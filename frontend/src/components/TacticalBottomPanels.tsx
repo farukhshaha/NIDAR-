@@ -27,6 +27,8 @@ export const TacticalBottomPanels: React.FC<TacticalBottomPanelsProps> = ({
   const gps = telemetry.gps;
   const nav = telemetry.navigation;
   const flight = telemetry.flight;
+  const isReplay = telemetry.data_source === 'REPLAY';
+  const isLinkLost = !isReplay && telemetry.data_health?.status === 'DISCONNECTED';
 
   // 1. Mission Status metrics
   const isAuto = flight.mode === 'AUTO';
@@ -38,8 +40,16 @@ export const TacticalBottomPanels: React.FC<TacticalBottomPanelsProps> = ({
         : 0)
   );
 
-  const missionState = isMissionActive ? 'EN ROUTE' : flight.armed ? 'LOITERING' : 'STANDBY';
-  const flightPhase = !flight.armed
+  const missionState = isLinkLost
+    ? 'UNKNOWN (LINK LOST)'
+    : isMissionActive
+    ? 'EN ROUTE'
+    : flight.armed
+    ? 'LOITERING'
+    : 'STANDBY';
+  const flightPhase = isLinkLost
+    ? 'UNKNOWN'
+    : !flight.armed
     ? 'GROUND'
     : (telemetry.position.altitude_m ?? 0) < 5
     ? 'TAKEOFF'
@@ -48,9 +58,11 @@ export const TacticalBottomPanels: React.FC<TacticalBottomPanelsProps> = ({
     : 'APPROACH';
 
   const nextWpLabel =
-    waypoints.length > 0
-      ? `WP${String(currentWaypointIndex ?? 1).padStart(2, '0')}`
-      : 'WP01';
+    waypoints.length > 0 && currentWaypointIndex !== null && currentWaypointIndex !== undefined
+      ? `WP${String(Math.min(waypoints.length, currentWaypointIndex + 1)).padStart(2, '0')}`
+      : waypoints.length > 0
+      ? 'WP01'
+      : 'None';
 
   // Distance to Home / Reference Point
   const distToHomeM = nav?.distance_to_home_m ?? null;
@@ -170,7 +182,7 @@ export const TacticalBottomPanels: React.FC<TacticalBottomPanelsProps> = ({
             <div>
               <span className="text-[9px] text-slate-500 uppercase block">Control Mode</span>
               <span className="text-base font-extrabold text-white tracking-wider">
-                {flight.mode || 'STANDBY'}
+                {flight.mode || 'UNKNOWN'}{isLinkLost && flight.mode ? ' (STALE)' : ''}
               </span>
             </div>
 
@@ -222,7 +234,9 @@ export const TacticalBottomPanels: React.FC<TacticalBottomPanelsProps> = ({
         {/* Bottom Mode Status */}
         <div className="mt-3 pt-2 border-t border-slate-800/60 flex items-center justify-between text-[11px]">
           <span className="text-slate-500 text-[10px] uppercase">GCS Override Link</span>
-          <span className="text-emerald-400 font-bold">READY</span>
+          <span className={`font-bold ${isLinkLost ? 'text-rose-400' : 'text-emerald-400'}`}>
+            {isLinkLost ? 'NO VEHICLE LINK' : 'LINK ACTIVE'}
+          </span>
         </div>
       </div>
 

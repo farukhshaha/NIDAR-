@@ -49,11 +49,33 @@ async def get_system_health() -> Dict[str, Any]:
     data_health = pipeline.reliability.get_data_health().model_dump() if pipeline else {}
     last_state = pipeline.latest_state if pipeline else None
 
+    from app.services.simulator_service import get_simulator_service
+    sim_active = get_simulator_service().is_active
+    replay_active = pipeline.get_replay_status().get("is_replaying", False) if pipeline else False
+
     return {
         "status": "UP",
         "timestamp_ms": int(time.time() * 1000),
         "database_status": db_status,
+        "vehicle_source": settings.vehicle_source,
+        "link_interface": settings.telemetry_transport,
         "operation_mode": settings.operation_mode,
+        "data_source": last_state.data_source if last_state else "UNKNOWN",
+        "connection_stage": last_state.connection_stage if last_state else "OFFLINE",
+        "expected_system_id": settings.expected_system_id,
+        "expected_component_id": settings.expected_component_id,
+        "observed_system_id": last_state.observed_system_id if last_state else None,
+        "observed_component_id": last_state.observed_component_id if last_state else None,
+        "observed_endpoint": last_state.observed_endpoint if last_state else None,
+        "identity_mismatch": last_state.identity_mismatch if last_state else False,
+        "mismatch_reason": last_state.mismatch_reason if last_state else None,
+        "mock_gnss_active": last_state.mock_gnss_active if last_state else False,
+        "last_heartbeat_at": last_state.last_heartbeat_at if last_state else None,
+        "last_update_age_ms": data_health.get("last_packet_age_ms"),
+        "mission_upload_state": pipeline._mission_upload_state if pipeline else "IDLE",
+        "session_epoch": pipeline._session_epoch if pipeline else 0,
+        "simulator_active": sim_active,
+        "replay_active": replay_active,
         "active_mission_id": pipeline.mission_id if pipeline else None,
         "websocket_client_count": ws_mgr.client_count,
         "transport": transport_stats,
@@ -67,10 +89,27 @@ async def get_system_health() -> Dict[str, Any]:
 @router.get("/api/status")
 async def get_system_status() -> Dict[str, Any]:
     pipeline = get_pipeline()
+    settings = get_settings()
     health = pipeline.reliability.get_data_health() if pipeline else None
+    last_state = pipeline.latest_state if pipeline else None
     return {
         "status": "OK",
-        "drone_id": pipeline.settings.drone_id if pipeline else "VEGAPilot-01",
+        "drone_id": settings.drone_id,
+        "vehicle_source": settings.vehicle_source,
+        "link_interface": settings.telemetry_transport,
+        "operation_mode": settings.operation_mode,
+        "data_source": last_state.data_source if last_state else "UNKNOWN",
+        "connection_stage": last_state.connection_stage if last_state else "OFFLINE",
+        "expected_system_id": settings.expected_system_id,
+        "expected_component_id": settings.expected_component_id,
+        "observed_system_id": last_state.observed_system_id if last_state else None,
+        "observed_component_id": last_state.observed_component_id if last_state else None,
+        "observed_endpoint": last_state.observed_endpoint if last_state else None,
+        "identity_mismatch": last_state.identity_mismatch if last_state else False,
+        "mismatch_reason": last_state.mismatch_reason if last_state else None,
+        "mock_gnss_active": last_state.mock_gnss_active if last_state else False,
+        "last_heartbeat_at": last_state.last_heartbeat_at if last_state else None,
+        "last_update_age_ms": health.last_packet_age_ms if health else None,
         "connection_state": health.status if health else "DISCONNECTED",
         "mission_id": pipeline.mission_id if pipeline else None,
     }
@@ -154,10 +193,18 @@ async def get_telemetry_logs(
 @router.post("/api/telemetry/replay/start")
 async def start_telemetry_replay(req: ReplayStartRequest) -> Dict[str, Any]:
     """Replays historical telemetry from SQLite back into the live dashboard and PFD."""
+    if get_settings().operation_mode == "HARDWARE":
+        raise HTTPException(
+            status_code=409,
+            detail="Telemetry replay is disabled while operating_mode is HARDWARE.",
+        )
     pipeline = get_pipeline()
     if not pipeline:
         raise HTTPException(status_code=503, detail="Pipeline not initialized")
-    return await pipeline.start_replay(mission_id=req.mission_id, speed=req.speed or 1.0)
+    try:
+        return await pipeline.start_replay(mission_id=req.mission_id, speed=req.speed or 1.0)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 @router.post("/api/telemetry/replay/stop")
@@ -189,16 +236,24 @@ class MockGpsRequest(BaseModel):
 @router.post("/api/telemetry/mock-gps")
 async def toggle_mock_gps(payload: MockGpsRequest) -> Dict[str, Any]:
     """Toggles or sets Mock GNSS injection for development / offline bench testing."""
+    if payload.enabled and get_settings().operation_mode == "HARDWARE":
+        raise HTTPException(
+            status_code=409,
+            detail="Mock GNSS injection is disabled while operating_mode is HARDWARE.",
+        )
     pipeline = get_pipeline()
     if not pipeline:
         raise HTTPException(status_code=503, detail="Pipeline not initialized")
-    result = pipeline.set_mock_gnss(
-        enabled=payload.enabled,
-        lat=payload.latitude,
-        lon=payload.longitude,
-        alt=payload.altitude,
-        sats=payload.satellites,
-    )
+    try:
+        result = pipeline.set_mock_gnss(
+            enabled=payload.enabled,
+            lat=payload.latitude,
+            lon=payload.longitude,
+            alt=payload.altitude,
+            sats=payload.satellites,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     await pipeline._broadcast_telemetry_tick()
     return {"status": "SUCCESS", "mock_gnss": result}
 
@@ -208,9 +263,10 @@ async def get_mock_gps_status() -> Dict[str, Any]:
     """Returns current mock GNSS state."""
     pipeline = get_pipeline()
     if not pipeline:
-        return {"mock_gnss_enabled": False}
+        return {"mock_gnss_enabled": False, "data_source": "UNKNOWN"}
     return {
         "mock_gnss_enabled": getattr(pipeline, "_mock_gnss_enabled", False),
+        "data_source": pipeline.latest_state.data_source,
         "latitude": pipeline.latest_state.gps.latitude,
         "longitude": pipeline.latest_state.gps.longitude,
         "satellites": pipeline.latest_state.gps.satellites,

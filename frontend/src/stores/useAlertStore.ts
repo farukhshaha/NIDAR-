@@ -24,7 +24,7 @@ export const useAlertStore = create<AlertStateStore>((set) => ({
       timestamp: Date.now(),
     };
     set((state) => ({
-      alerts: [item, ...state.alerts].slice(0, 8), // Keep latest 8 alerts
+      alerts: [item, ...state.alerts].slice(0, 25), // Keep latest 25 session events/alerts
     }));
   },
   removeAlert: (id) =>

@@ -58,7 +58,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         bind_host=settings.gcs_bind_host,
         bind_port=settings.telemetry_port,
         default_target_host=settings.drone_ip,
-        default_target_port=settings.telemetry_port,
+        default_target_port=settings.drone_port,
     )
     pipeline = TelemetryPipeline(transport=transport, mission_id=active_mission_id)
     set_pipeline(pipeline)

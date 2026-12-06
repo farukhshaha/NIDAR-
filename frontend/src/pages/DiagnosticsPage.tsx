@@ -34,6 +34,9 @@ export const DiagnosticsPage: React.FC = () => {
     }
   };
 
+  const isHardwareMode = healthData?.operation_mode === 'HARDWARE';
+  const isLocalSimProfile = (healthData?.vehicle_source || 'LOCAL_SIMULATOR') === 'LOCAL_SIMULATOR' && !isHardwareMode;
+
   useEffect(() => {
     loadData();
     const interval = setInterval(loadData, 2000);
@@ -49,8 +52,12 @@ export const DiagnosticsPage: React.FC = () => {
         message: 'Telemetry simulator streaming realistic MAVLink at 10Hz.',
       });
       await loadData();
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      addAlert({
+        type: 'WARNING',
+        title: 'SIMULATOR START BLOCKED',
+        message: e?.message || 'Could not start simulator.',
+      });
     }
   };
 
@@ -63,8 +70,12 @@ export const DiagnosticsPage: React.FC = () => {
         message: 'Telemetry stream halted.',
       });
       await loadData();
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      addAlert({
+        type: 'WARNING',
+        title: 'SIMULATOR STOP FAILED',
+        message: e?.message || 'Could not stop simulator.',
+      });
     }
   };
 
@@ -79,8 +90,12 @@ export const DiagnosticsPage: React.FC = () => {
         });
       }
       await loadData();
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      addAlert({
+        type: 'WARNING',
+        title: 'FAULT INJECTION BLOCKED',
+        message: e?.message || 'Could not inject simulator fault.',
+      });
     }
   };
 
@@ -183,10 +198,15 @@ export const DiagnosticsPage: React.FC = () => {
           </div>
 
           {/* Simulator Start/Stop Controls */}
+          {!isLocalSimProfile && (
+            <div className="mb-3 p-2.5 rounded bg-emerald-950/30 border border-emerald-500/40 text-[11px] text-emerald-300">
+              Active profile is <strong>{healthData?.vehicle_source || healthData?.operation_mode}</strong> — managed local simulator controls and fault injection are locked.
+            </div>
+          )}
           <div className="flex items-center gap-3 mb-4">
             <button
               onClick={handleStartSim}
-              disabled={simStatus?.is_active}
+              disabled={simStatus?.is_active || !isLocalSimProfile}
               className="flex-1 py-2 px-3 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-bold flex items-center justify-center gap-1.5 transition"
             >
               <Play className="w-3.5 h-3.5" /> Start Simulator

@@ -35,6 +35,10 @@ import {
   uploadMissionMavlink,
   downloadMissionMavlink,
   fetchMissionDetails,
+  startMissionRehearsal,
+  uploadRemoteRehearsalRoute,
+  startRemoteRehearsal,
+  fetchSimulatorStatus,
 } from '../services/apiService';
 import { useMissionStore } from '../stores/useMissionStore';
 import { useTelemetryStore } from '../stores/useTelemetryStore';
@@ -71,11 +75,116 @@ export const MissionsPage: React.FC = () => {
   } = useMissionStore();
 
   const { telemetry } = useTelemetryStore();
-  const { isWsConnected, status: connectionStatus } = useConnectionStore();
+  const {
+    isWsConnected,
+    vehicleStatus: connectionStatus,
+    vehicleSource,
+    dataSource,
+    identityMismatch,
+    mismatchReason,
+  } = useConnectionStore();
   const { addAlert } = useAlertStore();
 
   // Working copy of waypoints for draft editing
   const [localWps, setLocalWps] = useState<Waypoint[]>([]);
+  const [windNorth, setWindNorth] = useState(0);
+  const [windEast, setWindEast] = useState(0);
+  const [rehearsalBusy, setRehearsalBusy] = useState(false);
+  const [rehearsalStatus, setRehearsalStatus] = useState('');
+  const [remoteUploading, setRemoteUploading] = useState(false);
+  const [remoteStarting, setRemoteStarting] = useState(false);
+  const [remoteRouteAcked, setRemoteRouteAcked] = useState(false);
+  const [remoteRehearsalError, setRemoteRehearsalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setRemoteRouteAcked(false);
+    setRemoteRehearsalError(null);
+  }, [vehicleSource, activeMissionId]);
+
+  useEffect(() => {
+    if (uploadStatus === 'NOT_UPLOADED' || uploadStatus === 'UPLOAD_FAILED') {
+      setRemoteRouteAcked(false);
+    }
+  }, [uploadStatus]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const update = async () => {
+      try {
+        const sim = await fetchSimulatorStatus();
+        if (!cancelled) {
+          setRehearsalStatus(sim.is_active && sim.rehearsal
+            ? `Simulator · ${sim.phase === 'GROUND' ? 'On ground' : sim.phase.replaceAll('_', ' ')} · ${sim.reached_waypoints}/${sim.waypoint_count} checkpoints`
+            : '');
+        }
+      } catch {
+        if (!cancelled) setRehearsalStatus('');
+      }
+    };
+    const timer = window.setInterval(() => { void update(); }, 1000);
+    void update();
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const runRehearsal = async () => {
+    setRehearsalBusy(true);
+    try {
+      const result = await startMissionRehearsal(localWps, windNorth, windEast);
+      addAlert({
+        type: 'INFO',
+        title: 'Simulator start sent',
+        message: `Simulator accepted the route. Wind: ${result.checks.wind_mps} m/s. Furthest checkpoint: ${result.furthest_checkpoint_from_home_m} m from home.`,
+      });
+    } catch (error) {
+      addAlert({ type: 'WARNING', title: 'Rehearsal blocked', message: error instanceof Error ? error.message : 'Check simulator setup.' });
+    } finally {
+      setRehearsalBusy(false);
+    }
+  };
+
+  const handleSendRemoteRehearsalRoute = async () => {
+    setRemoteUploading(true);
+    setRemoteRehearsalError(null);
+    setRemoteRouteAcked(false);
+    try {
+      const result = await uploadRemoteRehearsalRoute(localWps, windNorth, windEast);
+      setRemoteRouteAcked(true);
+      setUploadStatus('ACKNOWLEDGED', result.message || 'Remote Simulator accepted route');
+      addAlert({
+        type: 'INFO',
+        title: 'REMOTE SIMULATOR ROUTE ACCEPTED',
+        message: `Remote Simulator at ${result.target} acknowledged ${result.waypoint_count} checkpoints (max ${result.furthest_checkpoint_from_home_m} m from home). Click Start Rehearsal to launch.`,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Remote simulator route upload failed.';
+      setRemoteRehearsalError(msg);
+      addAlert({ type: 'WARNING', title: 'REMOTE ROUTE REJECTED', message: msg });
+    } finally {
+      setRemoteUploading(false);
+    }
+  };
+
+  const handleStartRemoteRehearsal = async () => {
+    setRemoteStarting(true);
+    setRemoteRehearsalError(null);
+    try {
+      const result = await startRemoteRehearsal(windNorth, windEast);
+      addAlert({
+        type: 'INFO',
+        title: 'REMOTE SIMULATOR REHEARSAL STARTED',
+        message: `Preflight PASS (wind ${result.checks.wind_mps} m/s). Remote Simulator accepted MISSION_START.`,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Remote simulator preflight failed.';
+      setRemoteRehearsalError(msg);
+      addAlert({ type: 'WARNING', title: 'REMOTE PREFLIGHT FAILED', message: msg });
+    } finally {
+      setRemoteStarting(false);
+    }
+  };
   const [initialWpsJson, setInitialWpsJson] = useState<string>('[]');
 
   // Manual Waypoint Input Form
@@ -492,7 +601,7 @@ export const MissionsPage: React.FC = () => {
         try {
           const content = evt.target?.result as string;
           const res = await uploadMissionFile(file.name, content, activeMissionId);
-          if (res.waypoints && res.waypoints.length > 0) {
+          if (res.waypoints) {
             setLocalWps(res.waypoints);
             setWaypoints(res.waypoints);
             checkDirty(res.waypoints);
@@ -934,26 +1043,50 @@ export const MissionsPage: React.FC = () => {
             </form>
           </div>
 
-          {/* Upload Status Callout */}
-          {uploadStatus && uploadStatus !== 'NOT_UPLOADED' && (
-            <div className="mt-3 p-2 rounded border text-[11px] font-mono bg-slate-950/80 border-slate-800">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] text-slate-400 uppercase">MAVLink Upload:</span>
-                <span
-                  className={`font-bold ${
-                    uploadStatus === 'UPLOAD_SUCCESSFUL' || uploadStatus === 'ACKNOWLEDGED'
-                      ? 'text-emerald-400'
-                      : uploadStatus === 'UPLOADING'
-                      ? 'text-cyan-400 animate-pulse'
-                      : 'text-rose-400'
-                  }`}
-                >
-                  {uploadStatus}
-                </span>
-              </div>
-              {uploadMessage && <div className="text-[10px] text-slate-400 mt-1">{uploadMessage}</div>}
+          {/* Upload & Acceptance Status Callout (Request Sent vs Accepted vs Observed Action) */}
+          <div className="mt-3 p-2.5 rounded border text-[11px] font-mono bg-slate-950/80 border-slate-800 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] text-slate-400 uppercase">Source Profile:</span>
+              <span className="font-bold text-cyan-300">
+                {vehicleSource === 'REMOTE_SIMULATOR'
+                  ? 'REMOTE SIMULATOR'
+                  : vehicleSource === 'REAL_ARIES'
+                  ? 'REAL ARIES'
+                  : 'LOCAL SIMULATOR'}
+              </span>
             </div>
-          )}
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] text-slate-400 uppercase">
+                {uploadStatus === 'UPLOADING' ? 'Request Sent:' : 'Endpoint Acceptance:'}
+              </span>
+              <span
+                className={`font-bold ${
+                  uploadStatus === 'UPLOAD_SUCCESSFUL' || uploadStatus === 'ACKNOWLEDGED'
+                    ? 'text-emerald-400'
+                    : uploadStatus === 'UPLOADING'
+                    ? 'text-cyan-400 animate-pulse'
+                    : uploadStatus === 'UPLOAD_FAILED'
+                    ? 'text-rose-400'
+                    : 'text-slate-400'
+                }`}
+              >
+                {uploadStatus === 'ACKNOWLEDGED'
+                  ? vehicleSource === 'REAL_ARIES'
+                    ? 'AIRCRAFT ACCEPTED'
+                    : vehicleSource === 'REMOTE_SIMULATOR'
+                    ? 'REMOTE SIM ACCEPTED'
+                    : 'LOCAL SIM ACCEPTED'
+                  : uploadStatus || 'NOT_UPLOADED'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] text-slate-400 uppercase">Observed Action:</span>
+              <span className="text-slate-200 font-semibold">
+                {telemetry.flight.mode ? `${telemetry.flight.mode} (${telemetry.flight.armed ? 'ARMED' : 'DISARMED'})` : 'Unknown'}
+              </span>
+            </div>
+            {uploadMessage && <div className="text-[10px] text-slate-400 pt-1 border-t border-slate-800/80">{uploadMessage}</div>}
+          </div>
         </div>
       </div>
 
@@ -1002,6 +1135,51 @@ export const MissionsPage: React.FC = () => {
             SYNC FROM DRONE
           </button>
         </div>
+
+        {vehicleSource === 'REAL_ARIES' ? (
+          <div className="py-2 text-xs text-emerald-300/90">
+            Real ARIES Aircraft profile active — simulator rehearsal controls are disabled. Use VALIDATE and UPLOAD MISSION.
+          </div>
+        ) : vehicleSource === 'REMOTE_SIMULATOR' ? (
+          <div className="flex flex-wrap items-center gap-3 py-2 text-xs">
+            <span className="px-2 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/40 font-bold">
+              REMOTE SIMULATOR ({dataSource === 'REMOTE_SIMULATOR' ? 'CONNECTED' : dataSource})
+            </span>
+            <label>North wind (m/s) <input className="w-16 rounded bg-slate-800 px-1" type="number" step="0.5" value={windNorth} onChange={(event) => setWindNorth(Number(event.target.value))} /></label>
+            <label>East wind (m/s) <input className="w-16 rounded bg-slate-800 px-1" type="number" step="0.5" value={windEast} onChange={(event) => setWindEast(Number(event.target.value))} /></label>
+            <button
+              className="rounded bg-violet-700 hover:bg-violet-600 px-3 py-1.5 font-bold text-white disabled:opacity-40 cursor-pointer"
+              disabled={remoteUploading || localWps.length === 0 || identityMismatch}
+              onClick={() => void handleSendRemoteRehearsalRoute()}
+            >
+              {remoteUploading ? 'Sending Route…' : '1. Send Route (Remote Sim)'}
+            </button>
+            <button
+              className="rounded bg-cyan-700 hover:bg-cyan-600 px-3 py-1.5 font-bold text-white disabled:opacity-40 cursor-pointer"
+              disabled={remoteStarting || !remoteRouteAcked || identityMismatch}
+              onClick={() => void handleStartRemoteRehearsal()}
+            >
+              {remoteStarting ? 'Preflight (30s max)…' : '2. Start Rehearsal'}
+            </button>
+            <span role="status" className={remoteRehearsalError ? 'text-rose-400' : 'text-slate-300'}>
+              {remoteRehearsalError ||
+                (identityMismatch ? mismatchReason : null) ||
+                telemetry.last_status_text ||
+                (remoteRouteAcked
+                  ? 'Route accepted by Remote Simulator. Click Start Rehearsal to run 30s preflight & launch.'
+                  : 'Select checkpoints on map (<=500 m of remote home), then send route.')}
+            </span>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-3 py-2 text-sm">
+            <label>North wind (m/s) <input className="w-16 rounded bg-slate-800 px-1" type="number" step="0.5" value={windNorth} onChange={(event) => setWindNorth(Number(event.target.value))} /></label>
+            <label>East wind (m/s) <input className="w-16 rounded bg-slate-800 px-1" type="number" step="0.5" value={windEast} onChange={(event) => setWindEast(Number(event.target.value))} /></label>
+            <button className="rounded bg-cyan-900 px-3 py-1.5 disabled:opacity-50" disabled={rehearsalBusy || localWps.length === 0 || !!rehearsalStatus} onClick={() => void runRehearsal()}>
+              {rehearsalBusy ? 'Checking rehearsal…' : 'Rehearse in Simulator'}
+            </button>
+            <span role="status">{rehearsalStatus || 'Select Simulator mode and add checkpoints within 500 m of 19.876543°, 75.343210°.'}</span>
+          </div>
+        )}
 
         {/* Flight Profile Triggers */}
         <div className="flex items-center gap-1.5">

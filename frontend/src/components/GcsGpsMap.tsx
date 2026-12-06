@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback, forwardRef, useImperativeHandle } from 'react';
 import L from 'leaflet';
 import {
   Crosshair,
@@ -7,7 +7,8 @@ import {
   Trash2,
   MapPin,
   Tag,
-  Box,
+  SlidersHorizontal,
+  ChevronDown,
   Globe,
   Layers,
   AlertTriangle,
@@ -285,6 +286,12 @@ interface SatelliteStatus {
   }>;
 }
 
+export interface GcsGpsMapHandle {
+  recenterOnDrone: () => void;
+  centerOnHome: () => void;
+  fitMission: () => void;
+}
+
 interface GcsGpsMapProps {
   className?: string;
   heightClass?: string;
@@ -294,9 +301,10 @@ interface GcsGpsMapProps {
   onWaypointMoved?: (index: number, lat: number, lon: number) => void;
   onMapClickWaypointAdd?: (coords: { lat: number; lon: number }) => void;
   onDeleteWaypoint?: (index: number) => void;
+  onNavigateSettings?: () => void;
 }
 
-export const GcsGpsMap: React.FC<GcsGpsMapProps> = ({
+export const GcsGpsMap = forwardRef<GcsGpsMapHandle, GcsGpsMapProps>(({
   className = '',
   heightClass = 'h-[460px]',
   isPlanningMode: propPlanningMode,
@@ -305,7 +313,8 @@ export const GcsGpsMap: React.FC<GcsGpsMapProps> = ({
   onWaypointMoved,
   onMapClickWaypointAdd,
   onDeleteWaypoint,
-}) => {
+  onNavigateSettings,
+}, ref) => {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
 
@@ -371,10 +380,40 @@ export const GcsGpsMap: React.FC<GcsGpsMapProps> = ({
   const [showFlightTrail, setShowFlightTrail] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
   const [showSoiBoundary, setShowSoiBoundary] = useState(true);
+  const [hudVisible, setHudVisible] = useState(showHudOverlays);
+  const [isMapOptionsOpen, setIsMapOptionsOpen] = useState(false);
+  const mapOptionsRef = useRef<HTMLDivElement | null>(null);
+  const mapOptionsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const [fallbackMode, setFallbackMode] = useState<'none' | 'local_offline' | 'tactical_canvas'>('none');
   const [soiStatus, setSoiStatus] = useState<{ loaded: boolean; error?: string }>({ loaded: false });
   const [cursorCoords, setCursorCoords] = useState<{ lat: number; lon: number } | null>(null);
   const [satelliteStatus, setSatelliteStatus] = useState<SatelliteStatus | null>(null);
   const [showImageryModal, setShowImageryModal] = useState(false);
+
+  useEffect(() => {
+    setHudVisible(showHudOverlays);
+  }, [showHudOverlays]);
+
+  useEffect(() => {
+    if (!isMapOptionsOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (mapOptionsRef.current && !mapOptionsRef.current.contains(e.target as Node)) {
+        setIsMapOptionsOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsMapOptionsOpen(false);
+        mapOptionsButtonRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isMapOptionsOpen]);
 
   // Query backend for offline satellite dataset installation status & runtime map config
   useEffect(() => {
@@ -397,7 +436,8 @@ export const GcsGpsMap: React.FC<GcsGpsMapProps> = ({
   const gps = telemetry.gps;
   const droneLat = gps.latitude ?? telemetry.position.latitude;
   const droneLon = gps.longitude ?? telemetry.position.longitude;
-  const heading = telemetry.navigation?.heading_deg ?? gps.heading_deg ?? telemetry.attitude.yaw_deg ?? 0;
+  const rawHeading = telemetry.navigation?.heading_deg ?? gps.heading_deg ?? telemetry.attitude.yaw_deg ?? null;
+  const heading = rawHeading ?? 0;
   const connStatus = telemetry.data_health?.status ?? 'DISCONNECTED';
   const isDisconnected = connStatus === 'DISCONNECTED';
   const isGpsStale = isDisconnected || gps.is_stale || connStatus === 'STALE' || (gps.last_update_ms ? (Date.now() - gps.last_update_ms > 3000) : false);
@@ -509,15 +549,33 @@ export const GcsGpsMap: React.FC<GcsGpsMapProps> = ({
 
     mapInstanceRef.current = map;
 
-    // Observe container resizes so map immediately adapts to UI height/layout changes
+    // Observe container and viewport resizes so map immediately adapts without panning or resetting zoom
+    let resizeRafId: number | null = null;
+    const scheduleInvalidateSize = () => {
+      if (resizeRafId !== null) {
+        cancelAnimationFrame(resizeRafId);
+      }
+      resizeRafId = requestAnimationFrame(() => {
+        resizeRafId = null;
+        if (mapInstanceRef.current) {
+          mapInstanceRef.current.invalidateSize({ pan: false, animate: false });
+        }
+      });
+    };
+
     const resizeObserver = new ResizeObserver(() => {
-      map.invalidateSize();
+      scheduleInvalidateSize();
     });
     if (mapContainerRef.current) {
       resizeObserver.observe(mapContainerRef.current);
     }
+    window.addEventListener('resize', scheduleInvalidateSize);
 
     return () => {
+      if (resizeRafId !== null) {
+        cancelAnimationFrame(resizeRafId);
+      }
+      window.removeEventListener('resize', scheduleInvalidateSize);
       resizeObserver.disconnect();
       map.remove();
       mapInstanceRef.current = null;
@@ -612,6 +670,8 @@ export const GcsGpsMap: React.FC<GcsGpsMapProps> = ({
       satelliteLayerRef.current = null;
     }
 
+    setFallbackMode('none');
+
     if (showSatellite) {
       const currentProviders = getTileProviders(runtimeCartoKey);
       const provider = currentProviders[activeProvider] || currentProviders.carto_dark;
@@ -621,6 +681,13 @@ export const GcsGpsMap: React.FC<GcsGpsMapProps> = ({
         minZoom: 1,
         keepBuffer: 4,
         attribution: provider.attribution,
+      });
+
+      tileLayer.on('tileload', (loadEvent: any) => {
+        const tile = loadEvent.tile as HTMLImageElement | undefined;
+        if (tile && !tile.dataset.fallbackState) {
+          setFallbackMode((prev) => (prev === 'tactical_canvas' ? 'tactical_canvas' : 'none'));
+        }
       });
 
       // Resilient Fallback Handling:
@@ -639,6 +706,7 @@ export const GcsGpsMap: React.FC<GcsGpsMapProps> = ({
           tile.dataset.fallbackState === 'trying_offline'
         ) {
           tile.dataset.fallbackState = 'canvas_tactical';
+          setFallbackMode('tactical_canvas');
           renderTacticalFallbackTile(tile, coords);
           return;
         }
@@ -646,6 +714,7 @@ export const GcsGpsMap: React.FC<GcsGpsMapProps> = ({
         // External provider failed (e.g. Google Maps or remote host without network connection)
         if (!tile.dataset.fallbackState) {
           tile.dataset.fallbackState = 'trying_offline';
+          setFallbackMode((prev) => (prev === 'tactical_canvas' ? prev : 'local_offline'));
           tile.src = `/api/map/tiles/${coords.z}/${coords.x}/${coords.y}.png`;
         }
       });
@@ -773,11 +842,11 @@ export const GcsGpsMap: React.FC<GcsGpsMapProps> = ({
         <div class="font-bold ${isDisconnected ? 'text-rose-400' : isGpsStale ? 'text-amber-300' : 'text-cyan-300'}">VEGAPilot-01 (${statusText})</div>
         <div>LAT: ${droneLat.toFixed(6)}°</div>
         <div>LON: ${droneLon.toFixed(6)}°</div>
-        <div>HDG: ${Math.round(heading)}°</div>
+        <div>HDG: ${rawHeading !== null && rawHeading !== undefined ? `${Math.round(rawHeading)}°` : 'Unknown'}</div>
       </div>`,
       { direction: 'top', offset: [0, -28], className: 'gcs-dark-tooltip' }
     );
-  }, [droneLat, droneLon, heading, hasGpsFix, isGpsStale, isDisconnected, gps.gps_fix]);
+  }, [droneLat, droneLon, heading, rawHeading, hasGpsFix, isGpsStale, isDisconnected, gps.gps_fix]);
 
   // 4. Update or Render Home Marker
   useEffect(() => {
@@ -1030,297 +1099,284 @@ export const GcsGpsMap: React.FC<GcsGpsMapProps> = ({
     }
   }, []);
 
+  useImperativeHandle(
+    ref,
+    () => ({
+      recenterOnDrone: handleCenterOnDrone,
+      centerOnHome: handleCenterOnHome,
+      fitMission: handleFitMission,
+    }),
+    [handleCenterOnDrone, handleCenterOnHome, handleFitMission]
+  );
+
+  const activeProviderLabel = providers[activeProvider]?.name || 'Google Satellite Hybrid';
+
   return (
     <div className={`relative bg-slate-900 border border-slate-800 rounded-lg overflow-hidden flex flex-col ${className}`}>
-      {/* Map Header & Interactive Mode Indicators */}
-      <div className="flex items-center justify-between px-3 py-2 bg-slate-950/90 border-b border-slate-800 z-10 font-mono text-xs">
-        <div className="flex items-center gap-2 flex-wrap">
-          {/* Tactical 2D / 3D Mode Selector */}
-          <div className="flex items-center gap-1 bg-slate-900/90 p-0.5 rounded border border-slate-800">
+      {/* Streamlined Map Header Bar */}
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-950/95 border-b border-slate-800 relative z-[500] font-mono text-xs flex-wrap">
+        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+          {/* Active Mode & Planning Indicator */}
+          {isPlanningMode ? (
+            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 flex items-center gap-1">
+              <Crosshair className="w-3 h-3" /> PLANNING MODE (CLICK MAP TO ADD WP)
+            </span>
+          ) : (
+            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-900 text-cyan-300 border border-slate-700/80 flex items-center gap-1 truncate max-w-[200px]">
+              <Globe className="w-3 h-3 text-cyan-400 shrink-0" />
+              <span className="truncate">{activeProviderLabel}</span>
+            </span>
+          )}
+
+          {/* Meaningful Offline / Fallback Tile Status */}
+          {fallbackMode === 'tactical_canvas' ? (
             <button
               type="button"
-              className="px-2.5 py-0.5 rounded text-[10px] font-bold bg-cyan-500 text-slate-950 shadow-sm"
+              onClick={() => setShowImageryModal(true)}
+              className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 hover:bg-amber-500/30 flex items-center gap-1 transition"
+              title="Tile source unreachable — rendering offline tactical grid fallback"
             >
-              2D
+              <AlertTriangle className="w-3 h-3 text-amber-400 shrink-0" /> FALLBACK: TACTICAL GRID
             </button>
-            <button
-              type="button"
-              disabled
-              title="3D Mode Disabled: Operating in 100% offline 2D canvas mode"
-              className="px-2.5 py-0.5 rounded text-[10px] font-bold text-slate-600 cursor-not-allowed flex items-center gap-1"
-            >
-              <Box className="w-2.5 h-2.5" /> 3D
-            </button>
-          </div>
-
-          <div className="hidden sm:flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 text-slate-400 text-[10px] border border-slate-800">
-            <span>SCALE:</span>
-            <span className="text-white font-bold">500m</span>
-          </div>
-
-          {/* Genuine Offline Satellite Imagery Status Indicator */}
-          {satelliteStatus?.installed ? (
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 flex items-center gap-1">
-              <Globe className="w-3 h-3 text-emerald-400" /> SAT: {satelliteStatus.tile_source?.toUpperCase() || 'LOCAL OFFLINE'}
+          ) : fallbackMode === 'local_offline' ? (
+            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 flex items-center gap-1">
+              <MapPin className="w-3 h-3 text-cyan-400 shrink-0" /> FALLBACK: LOCAL CACHE
+            </span>
+          ) : satelliteStatus?.installed ? (
+            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 flex items-center gap-1">
+              <Globe className="w-3 h-3 text-emerald-400 shrink-0" /> OFFLINE SAT: {satelliteStatus.tile_source?.toUpperCase() || 'READY'}
             </span>
           ) : (
             <button
               type="button"
               onClick={() => setShowImageryModal(true)}
-              className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 hover:bg-amber-500/30 flex items-center gap-1 transition"
-              title="Click to view offline satellite setup requirements"
+              className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/35 hover:bg-amber-500/25 flex items-center gap-1 transition"
+              title="Local offline satellite archive not installed — click for setup guidance"
             >
-              <AlertTriangle className="w-3 h-3 text-amber-400" /> SAT: NOT INSTALLED
+              <AlertTriangle className="w-3 h-3 text-amber-400 shrink-0" /> OFFLINE SAT: NOT INSTALLED
             </button>
           )}
 
-          {/* Survey of India (SOI) Sovereign Boundary Compliance Badge */}
-          <button
-            type="button"
-            onClick={() => setShowSoiBoundary(!showSoiBoundary)}
-            className={`px-2 py-0.5 rounded text-[10px] font-bold border flex items-center gap-1 transition ${
-              showSoiBoundary && soiStatus.loaded
-                ? 'bg-amber-500/20 text-amber-300 border-amber-500/40 shadow-[0_0_8px_rgba(245,158,11,0.25)]'
-                : showSoiBoundary
-                ? 'bg-slate-800 text-amber-400 border-slate-700'
-                : 'bg-slate-800 text-slate-500 border-slate-700/50'
-            }`}
-            title="Survey of India (SOI) Compliant Sovereign Boundary Layer (Includes entire J&K, Ladakh, Aksai Chin, and Arunachal Pradesh)"
-          >
-            <ShieldCheck className="w-3 h-3 text-amber-400" />
-            SOI: {showSoiBoundary ? 'COMPLIANT' : 'OFF'}
-          </button>
-
-          {/* Planning vs Normal Monitoring Mode Pill */}
-          {isPlanningMode ? (
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 flex items-center gap-1 animate-pulse">
-              <Crosshair className="w-3 h-3" /> MISSION PLANNING (CLICK MAP TO ADD WP)
-            </span>
-          ) : activeProvider.startsWith('google') ? (
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 flex items-center gap-1">
-              <Globe className="w-3 h-3 text-cyan-400" /> GOOGLE MAPS ENGINE
-            </span>
-          ) : (
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800/80 text-slate-300 border border-slate-700/60 flex items-center gap-1">
-              <MapPin className="w-3 h-3 text-cyan-400" /> TACTICAL OFFLINE ENGINE
+          {showSoiBoundary && soiStatus.loaded && (
+            <span
+              className="hidden sm:inline-flex px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/10 text-amber-300 border border-amber-500/30 items-center gap-1"
+              title="Survey of India (SOI) Compliant Sovereign Boundary Layer active"
+            >
+              <ShieldCheck className="w-3 h-3 text-amber-400" /> SOI
             </span>
           )}
         </div>
 
-        {/* Header Map Quick Controls */}
-        <div className="flex items-center gap-1.5 flex-wrap">
-          {/* Quick Base Map Mode Buttons (Google Maps Prominent) */}
-          <div className="hidden lg:flex items-center bg-slate-900 border border-slate-700/80 rounded p-0.5 text-[9px] font-mono">
-            <button
-              type="button"
-              onClick={() => handleSelectProvider('google_hybrid')}
-              className={`px-1.5 py-0.5 rounded transition font-bold ${
-                activeProvider === 'google_hybrid'
-                  ? 'bg-cyan-500 text-slate-950 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              title="Google Maps: Satellite with Roads & Labels"
-            >
-              Google Hybrid
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSelectProvider('google_sat')}
-              className={`px-1.5 py-0.5 rounded transition font-bold ${
-                activeProvider === 'google_sat'
-                  ? 'bg-cyan-500 text-slate-950 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              title="Google Maps: High-Res Clean Satellite Aerial"
-            >
-              Satellite
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSelectProvider('google_terrain')}
-              className={`px-1.5 py-0.5 rounded transition font-bold ${
-                activeProvider === 'google_terrain'
-                  ? 'bg-cyan-500 text-slate-950 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              title="Google Maps: Elevation & Topographic Relief"
-            >
-              Terrain
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSelectProvider('google_streets')}
-              className={`px-1.5 py-0.5 rounded transition font-bold ${
-                activeProvider === 'google_streets'
-                  ? 'bg-cyan-500 text-slate-950 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              title="Google Maps: Street Map"
-            >
-              Streets
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSelectProvider('local_offline')}
-              className={`px-1.5 py-0.5 rounded transition font-bold ${
-                activeProvider === 'local_offline'
-                  ? 'bg-cyan-500 text-slate-950 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              title="VEGAPilot Offline MBTiles & Local Tiles"
-            >
-              Offline MBTiles
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSelectProvider('carto_dark')}
-              className={`px-1.5 py-0.5 rounded transition font-bold ${
-                activeProvider === 'carto_dark'
-                  ? 'bg-cyan-500 text-slate-950 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              title={
-                providers.carto_dark.url.includes('/api/map/')
-                  ? 'Tactical Dark Ops Base Map (Offline Mode)'
-                  : 'Tactical Dark Ops Base Map (Carto Authenticated)'
-              }
-            >
-              {providers.carto_dark.name}
-            </button>
-          </div>
-
-          {/* Base Map Imagery Provider Dropdown */}
-          <div className="flex items-center gap-1 bg-slate-900 border border-slate-700/80 rounded px-1.5 py-0.5">
-            <Globe className="w-3 h-3 text-cyan-400 shrink-0" />
-            <select
-              value={activeProvider}
-              onChange={(e) => handleSelectProvider(e.target.value as TileProviderType)}
-              className="bg-transparent text-slate-200 text-[10px] font-mono outline-none cursor-pointer font-bold"
-              title="Select Base Map Imagery Source"
-            >
-              <option value="google_hybrid" className="bg-slate-900 text-slate-200">Google Satellite Hybrid</option>
-              <option value="google_sat" className="bg-slate-900 text-slate-200">Google Satellite (Clean)</option>
-              <option value="google_terrain" className="bg-slate-900 text-slate-200">Google Terrain / Topo</option>
-              <option value="google_streets" className="bg-slate-900 text-slate-200">Google Street Map</option>
-              <option value="local_offline" className="bg-slate-900 text-slate-200">Offline MBTiles</option>
-              <option value="carto_dark" className="bg-slate-900 text-slate-200">{providers.carto_dark.name}</option>
-              <option value="esri_sat" className="bg-slate-900 text-slate-200">Esri World Imagery</option>
-            </select>
-          </div>
-
+        {/* Right Quick Utilities & Consolidated Map Options Popover */}
+        <div className="flex items-center gap-1.5 relative" ref={mapOptionsRef}>
           {flightTrail.length > 0 && (
             <button
+              type="button"
               onClick={clearFlightTrail}
-              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-rose-400 text-[10px] font-mono flex items-center gap-1 transition"
+              className="px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-rose-400 border border-slate-700/80 text-[10px] font-mono flex items-center gap-1 transition"
               title="Clear actual flight path track"
             >
-              <Trash2 className="w-2.5 h-2.5" /> Clear Track
+              <Trash2 className="w-3 h-3" /> Clear Track
             </button>
           )}
 
-          {/* Survey of India Sovereign Border Layer Toggle */}
           <button
-            onClick={() => setShowSoiBoundary(!showSoiBoundary)}
-            className={`px-2 py-0.5 rounded text-xs transition flex items-center gap-1 font-bold ${
-              showSoiBoundary
-                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 shadow-[0_0_8px_rgba(245,158,11,0.2)]'
-                : 'bg-slate-800 text-slate-500 border border-slate-700/50'
+            ref={mapOptionsButtonRef}
+            type="button"
+            aria-expanded={isMapOptionsOpen}
+            aria-haspopup="true"
+            onClick={() => setIsMapOptionsOpen((prev) => !prev)}
+            className={`px-2.5 py-1 rounded text-[11px] font-mono font-bold border flex items-center gap-1.5 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+              isMapOptionsOpen
+                ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/50'
+                : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700/80'
             }`}
-            title="Toggle Survey of India (SOI) Sovereign Boundary Layer"
+            title="Configure base imagery provider and tactical map layers"
           >
-            <ShieldCheck className="w-3 h-3" /> SOI
+            <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-400" />
+            <span>Map Options</span>
+            <ChevronDown className={`w-3 h-3 transition-transform ${isMapOptionsOpen ? 'rotate-180' : ''}`} />
           </button>
 
-          {/* Satellite Layer Toggle */}
-          <button
-            onClick={() => setShowSatellite(!showSatellite)}
-            className={`px-2 py-0.5 rounded text-xs transition flex items-center gap-1 font-bold ${
-              showSatellite
-                ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 shadow-[0_0_8px_rgba(6,182,212,0.2)]'
-                : 'bg-slate-800 text-slate-500 border border-slate-700/50'
-            }`}
-            title="Toggle Base Map Imagery Layer"
-          >
-            <Globe className="w-3 h-3" /> Tiles
-          </button>
+          {isMapOptionsOpen && (
+            <div
+              role="dialog"
+              aria-label="Map Options"
+              className="absolute right-0 top-full mt-1.5 w-72 bg-slate-950/98 backdrop-blur-md border border-slate-700 rounded-xl shadow-2xl p-3 z-[600] space-y-3 text-xs"
+            >
+              <div className="space-y-1">
+                <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                  Base Imagery Provider
+                </label>
+                <select
+                  value={activeProvider}
+                  onChange={(e) => handleSelectProvider(e.target.value as TileProviderType)}
+                  className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-slate-100 text-[11px] font-mono outline-none focus:border-cyan-500 cursor-pointer"
+                >
+                  <option value="google_hybrid">Google Satellite Hybrid</option>
+                  <option value="google_sat">Google Satellite (Clean)</option>
+                  <option value="google_terrain">Google Terrain / Topo</option>
+                  <option value="google_streets">Google Street Map</option>
+                  <option value="local_offline">Offline MBTiles</option>
+                  <option value="carto_dark">{providers.carto_dark.name}</option>
+                  <option value="esri_sat">Esri World Imagery</option>
+                </select>
+              </div>
 
-          {/* Tactical Grid Toggle */}
-          <button
-            onClick={() => setShowGrid(!showGrid)}
-            className={`px-2 py-0.5 rounded text-xs transition flex items-center gap-1 ${
-              showGrid
-                ? 'bg-slate-700 text-slate-200 border border-slate-600'
-                : 'bg-slate-800 text-slate-500 border border-slate-700/50'
-            }`}
-            title="Toggle Tactical Coordinate Grid Overlay"
-          >
-            <Layers className="w-3 h-3" /> Grid
-          </button>
+              <div className="space-y-1.5">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Overlays &amp; Layers
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setShowSatellite(!showSatellite)}
+                    className={`px-2 py-1 rounded border text-left flex items-center gap-1.5 transition ${
+                      showSatellite
+                        ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40'
+                        : 'bg-slate-900 text-slate-400 border-slate-800'
+                    }`}
+                  >
+                    <Globe className="w-3 h-3 shrink-0" /> Base Tiles
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowGrid(!showGrid)}
+                    className={`px-2 py-1 rounded border text-left flex items-center gap-1.5 transition ${
+                      showGrid
+                        ? 'bg-slate-700 text-slate-100 border-slate-500'
+                        : 'bg-slate-900 text-slate-400 border-slate-800'
+                    }`}
+                  >
+                    <Layers className="w-3 h-3 shrink-0" /> Tactical Grid
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowPlannedRoute(!showPlannedRoute)}
+                    className={`px-2 py-1 rounded border text-left flex items-center gap-1.5 transition ${
+                      showPlannedRoute
+                        ? 'bg-amber-500/20 text-amber-200 border-amber-500/40'
+                        : 'bg-slate-900 text-slate-400 border-slate-800'
+                    }`}
+                  >
+                    Planned Route
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowFlightTrail(!showFlightTrail)}
+                    className={`px-2 py-1 rounded border text-left flex items-center gap-1.5 transition ${
+                      showFlightTrail
+                        ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40'
+                        : 'bg-slate-900 text-slate-400 border-slate-800'
+                    }`}
+                  >
+                    Flight Trail
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowLabels(!showLabels)}
+                    className={`px-2 py-1 rounded border text-left flex items-center gap-1.5 transition ${
+                      showLabels
+                        ? 'bg-slate-700 text-slate-100 border-slate-500'
+                        : 'bg-slate-900 text-slate-400 border-slate-800'
+                    }`}
+                  >
+                    <Tag className="w-3 h-3 shrink-0" /> WP Labels
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSoiBoundary(!showSoiBoundary)}
+                    className={`px-2 py-1 rounded border text-left flex items-center gap-1.5 transition ${
+                      showSoiBoundary
+                        ? 'bg-amber-500/20 text-amber-200 border-amber-500/40'
+                        : 'bg-slate-900 text-slate-400 border-slate-800'
+                    }`}
+                  >
+                    <ShieldCheck className="w-3 h-3 shrink-0" /> SOI Border
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHudVisible((prev) => !prev)}
+                    className={`col-span-2 px-2 py-1 rounded border text-left flex items-center justify-between transition ${
+                      hudVisible
+                        ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/35'
+                        : 'bg-slate-900 text-slate-400 border-slate-800'
+                    }`}
+                  >
+                    <span>Map HUD Overlays (VEGAPilot-01 &amp; Compass)</span>
+                    <span className="font-bold">{hudVisible ? 'ON' : 'OFF'}</span>
+                  </button>
+                </div>
+              </div>
 
-          <button
-            onClick={() => setShowPlannedRoute(!showPlannedRoute)}
-            className={`px-2 py-0.5 rounded text-xs transition ${showPlannedRoute ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' : 'bg-slate-800 text-slate-500'}`}
-            title="Toggle Planned Route"
-          >
-            Route
-          </button>
-
-          <button
-            onClick={() => setShowFlightTrail(!showFlightTrail)}
-            className={`px-2 py-0.5 rounded text-xs transition ${showFlightTrail ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30' : 'bg-slate-800 text-slate-500'}`}
-            title="Toggle Actual Flight Trail"
-          >
-            Trail
-          </button>
-
-          <button
-            onClick={() => setShowLabels(!showLabels)}
-            className={`px-2 py-0.5 rounded text-xs transition flex items-center gap-0.5 ${showLabels ? 'bg-slate-700 text-slate-200' : 'bg-slate-800 text-slate-500'}`}
-            title="Toggle Waypoint Labels"
-          >
-            <Tag className="w-3 h-3" /> Labels
-          </button>
+              <div className="pt-2 border-t border-slate-800 flex items-center justify-between text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMapOptionsOpen(false);
+                    setShowImageryModal(true);
+                  }}
+                  className="text-cyan-400 hover:text-cyan-300 font-semibold"
+                >
+                  Offline Imagery &amp; SOI Setup →
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsMapOptionsOpen(false)}
+                  className="text-slate-400 hover:text-slate-200"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
       {/* Main Interactive Map Leaflet Container */}
-      <div className={`relative w-full ${heightClass} bg-slate-950 flex-1`}>
+      <div className={`relative w-full ${heightClass} bg-slate-950 shrink-0`}>
         <div
           ref={mapContainerRef}
           className={`w-full h-full ${isPlanningMode ? 'cursor-crosshair' : 'cursor-grab'}`}
         />
 
         {/* Floating Drone Information HUD Card (Top-Left) */}
-        {showHudOverlays && (
+        {hudVisible && (
           <DroneInfoHudCard
             telemetry={telemetry}
-            className="absolute top-3 left-3 z-[450]"
+            onNavigateSettings={onNavigateSettings}
+            className="absolute top-2.5 left-2.5 z-[450]"
           />
         )}
 
         {/* Floating Tactical Compass (Bottom-Left) */}
-        {showHudOverlays && (
+        {hudVisible && (
           <TacticalCompass
-            headingDeg={heading}
+            headingDeg={rawHeading}
             bearingToHomeDeg={bearingToHomeDeg}
-            className="absolute bottom-3 left-3 z-[450]"
+            size={96}
+            className="hidden sm:flex absolute bottom-2.5 left-2.5 z-[450]"
           />
         )}
 
         {/* Map Control Buttons Floating Toolbar (Right Side) */}
-        <div className="absolute top-3 right-3 z-[400] flex flex-col gap-2 font-mono">
+        <div className="absolute top-2.5 right-2.5 z-[400] flex flex-col gap-2 font-mono">
           <div className="flex flex-col bg-slate-950/85 backdrop-blur-md border border-slate-800 rounded-lg overflow-hidden shadow-xl">
             <button
+              type="button"
               onClick={() => mapInstanceRef.current?.zoomIn()}
               className="p-2 hover:bg-slate-800 text-slate-200 text-xs font-bold text-center border-b border-slate-800"
               title="Zoom In"
+              aria-label="Zoom In"
             >
               +
             </button>
             <button
+              type="button"
               onClick={() => mapInstanceRef.current?.zoomOut()}
               className="p-2 hover:bg-slate-800 text-slate-200 text-xs font-bold text-center"
               title="Zoom Out"
+              aria-label="Zoom Out"
             >
               -
             </button>
@@ -1328,43 +1384,51 @@ export const GcsGpsMap: React.FC<GcsGpsMapProps> = ({
 
           <div className="flex flex-col bg-slate-950/85 backdrop-blur-md border border-slate-800 rounded-lg overflow-hidden shadow-xl">
             <button
+              type="button"
               onClick={handleCenterOnDrone}
               disabled={droneLat === null || droneLon === null}
               className="p-2 hover:bg-slate-800 text-cyan-400 hover:text-cyan-300 disabled:opacity-30 border-b border-slate-800"
               title="Center on Drone (Recenter Target)"
+              aria-label="Recenter on Drone"
             >
               <Crosshair className="w-4 h-4" />
             </button>
             <button
+              type="button"
               onClick={handleCenterOnHome}
               disabled={!homePosition}
               className="p-2 hover:bg-slate-800 text-emerald-400 hover:text-emerald-300 disabled:opacity-30 border-b border-slate-800"
               title="Center on Launch / Home"
+              aria-label="Center on Home"
             >
               <HomeIcon className="w-4 h-4" />
             </button>
             <button
+              type="button"
               onClick={handleFitMission}
               className="p-2 hover:bg-slate-800 text-amber-400 hover:text-amber-300 border-b border-slate-800"
               title="Fit Entire Mission to Viewport"
+              aria-label="Fit Mission"
             >
               <Maximize2 className="w-4 h-4" />
             </button>
             <button
+              type="button"
               onClick={handleFitNationalBorder}
               className="p-2 hover:bg-slate-800 text-amber-300 hover:text-amber-200"
               title="Fit National Survey of India (SOI) Sovereign Boundary"
+              aria-label="Fit SOI Boundary"
             >
               <ShieldCheck className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        {/* Live Cursor & Map Legend (Bottom-Right) */}
-        <div className="absolute bottom-3 right-3 z-[400] flex flex-col items-end gap-1.5 font-mono pointer-events-none">
+        {/* Live Cursor & Map Legend (Bottom-Right, raised slightly so Leaflet attribution stays clear) */}
+        <div className="absolute bottom-7 right-2.5 z-[400] flex flex-col items-end gap-1 font-mono pointer-events-none">
           {/* Distance & Bearing to Home */}
           {distToHomeM !== null && (
-            <div className="bg-slate-950/85 backdrop-blur-md px-3 py-1.5 rounded-lg border border-slate-800 text-xs text-right shadow-xl">
+            <div className="bg-slate-950/85 backdrop-blur-md px-2.5 py-1 rounded-lg border border-slate-800 text-xs text-right shadow-xl">
               <span className="text-[9px] text-slate-500 uppercase block flex items-center justify-end gap-1">
                 <HomeIcon className="w-2.5 h-2.5 text-emerald-400" /> Dist to Home
               </span>
@@ -1497,4 +1561,6 @@ export const GcsGpsMap: React.FC<GcsGpsMapProps> = ({
       )}
     </div>
   );
-};
+});
+
+GcsGpsMap.displayName = 'GcsGpsMap';

@@ -6,47 +6,51 @@ import type { SensorStatusItem } from '../types/telemetry';
 
 export const SensorHealthWidget: React.FC = () => {
   const { telemetry } = useTelemetryStore();
-  const { status } = useConnectionStore();
-  const isDisconnected = status === 'DISCONNECTED';
+  const { vehicleStatus, dataSource, mockGnssActive } = useConnectionStore();
+  const isDisconnected = dataSource !== 'REPLAY' && vehicleStatus === 'DISCONNECTED';
 
-  // 1. IMU Evaluation
+  // 1. IMU Evaluation (plausible attitude != IMU calibration verification)
   let imuStatus: SensorStatusItem['status'] = 'NO DATA';
   let imuDetails = 'No attitude telemetry';
   if (!isDisconnected && telemetry.attitude.roll_deg !== null && telemetry.attitude.pitch_deg !== null) {
     const maxTilt = Math.max(Math.abs(telemetry.attitude.roll_deg), Math.abs(telemetry.attitude.pitch_deg));
     if (maxTilt > 45) {
       imuStatus = 'WARNING';
-      imuDetails = `Excessive tilt (${maxTilt.toFixed(1)}°)`;
+      imuDetails = `High tilt (${maxTilt.toFixed(1)}°) • IMU calibration unverified`;
     } else {
-      imuStatus = 'OK';
-      imuDetails = `Nominal • Roll: ${telemetry.attitude.roll_deg.toFixed(1)}°, Pitch: ${telemetry.attitude.pitch_deg.toFixed(1)}°`;
+      imuStatus = 'UNKNOWN';
+      imuDetails = `Attitude stream (${telemetry.attitude.roll_deg.toFixed(1)}° / ${telemetry.attitude.pitch_deg.toFixed(1)}°) • Calibration unverified`;
     }
   }
 
   // 2. GNSS Evaluation
   let gnssStatus: SensorStatusItem['status'] = 'NO DATA';
   let gnssDetails = 'No satellite lock';
-  if (!isDisconnected && telemetry.gps.fix_type !== null) {
+  if (mockGnssActive) {
+    gnssStatus = 'WARNING';
+    gnssDetails = 'Mock GNSS injector active (not hardware GNSS)';
+  } else if (!isDisconnected && telemetry.gps.fix_type !== null) {
     const fix = telemetry.gps.fix_type;
-    const sats = telemetry.gps.satellites ?? 0;
-    if (fix >= 3 && sats >= 6) {
+    const rawSats = telemetry.gps.satellites;
+    const satsKnown = rawSats !== null && rawSats !== undefined;
+    if (fix >= 3 && satsKnown && rawSats >= 6) {
       gnssStatus = 'OK';
-      gnssDetails = `3D Fix (${sats} sats tracked)`;
-    } else if (fix === 2 || (fix >= 3 && sats < 6)) {
+      gnssDetails = `3D Fix reported (${rawSats} sats tracked)`;
+    } else if (fix >= 2) {
       gnssStatus = 'WARNING';
-      gnssDetails = `Degraded fix (${sats} sats)`;
+      gnssDetails = satsKnown ? `Degraded fix (${rawSats} sats)` : 'Fix reported • satellite count unknown';
     } else {
       gnssStatus = 'ERROR';
       gnssDetails = 'No GPS fix acquired';
     }
   }
 
-  // 3. BAROMETER Evaluation
+  // 3. BAROMETER Evaluation (altitude field != barometer calibration)
   let baroStatus: SensorStatusItem['status'] = 'NO DATA';
   let baroDetails = 'No pressure/altitude report';
   if (!isDisconnected && telemetry.position.altitude_m !== null) {
-    baroStatus = 'OK';
-    baroDetails = `Active • MSL: ${telemetry.position.altitude_m.toFixed(1)}m, Rel: ${telemetry.position.relative_altitude_m?.toFixed(1) ?? '--'}m`;
+    baroStatus = 'UNKNOWN';
+    baroDetails = `Altitude field (${telemetry.position.altitude_m.toFixed(1)}m MSL) • Baro calibration unverified`;
   }
 
   const sensors: SensorStatusItem[] = [
@@ -73,6 +77,12 @@ export const SensorHealthWidget: React.FC = () => {
         return (
           <span className="text-[10px] font-bold text-red-400 bg-red-500/10 border border-red-500/30 px-1.5 py-0.5 rounded animate-pulse">
             ERROR
+          </span>
+        );
+      case 'UNKNOWN':
+        return (
+          <span className="text-[10px] font-bold text-slate-300 bg-slate-800 border border-slate-700 px-1.5 py-0.5 rounded">
+            UNVERIFIED
           </span>
         );
       default:

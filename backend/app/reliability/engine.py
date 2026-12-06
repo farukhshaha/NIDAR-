@@ -22,9 +22,9 @@ class TelemetryReliabilityEngine:
         self.highest_source_sequence: Optional[int] = None
         self.last_received_source_sequence: Optional[int] = None
 
-        # Bounded sliding window for seen sequences: O(1) membership, zero memory leak
-        self._seen_deque: collections.deque[int] = collections.deque(maxlen=2048)
-        self._seen_set: Set[int] = set()
+        # Bounded sliding window for seen sequences: O(1) membership, <256 to prevent 8-bit MAVLink wraparound collisions
+        self._seen_deque: collections.deque = collections.deque(maxlen=128)
+        self._seen_set: Set[Any] = set()
 
         # Gap and recovery records
         # Map: seq -> {"detected_at": ms, "status": "MISSING"|"RECOVERING"|"RECOVERED"|"UNRECOVERED", "recovered_at": ms}

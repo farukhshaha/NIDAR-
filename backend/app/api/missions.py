@@ -634,15 +634,18 @@ async def validate_mission_plan(
     # 4. Vehicle Connectivity Check
     pipeline = get_pipeline()
     is_connected = False
+    mismatch_reason = None
     if pipeline:
         conn_state = pipeline.latest_state.data_health.status
-        is_connected = conn_state not in ("DISCONNECTED", "CONNECTING", "UNKNOWN")
+        mismatch_reason = pipeline.latest_state.mismatch_reason if pipeline.latest_state.identity_mismatch else None
+        is_connected = (conn_state not in ("DISCONNECTED", "CONNECTING", "UNKNOWN")) and not mismatch_reason
 
     if is_connected:
         checks.append({"name": "Vehicle Telemetry", "passed": True, "message": "Telemetry link operational and responsive."})
     else:
-        checks.append({"name": "Vehicle Telemetry", "passed": False, "message": "Vehicle link is currently disconnected."})
-        errors.append("Vehicle must be connected to dispatch mission upload.")
+        msg = mismatch_reason or "Vehicle link is currently disconnected."
+        checks.append({"name": "Vehicle Telemetry", "passed": False, "message": msg})
+        errors.append(mismatch_reason or "Vehicle must be connected to dispatch mission upload.")
 
     is_ready = (len(errors) == 0)
     return {

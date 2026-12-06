@@ -1,4 +1,4 @@
-import type { Mission, NetworkConfig, TelemetryPacketItem, GapEvent } from '../types/telemetry';
+import type { Mission, NetworkConfig, TelemetryPacketItem, GapEvent, Waypoint } from '../types/telemetry';
 
 const BASE_URL = '';
 
@@ -141,13 +141,63 @@ export async function fetchSimulatorStatus(): Promise<any> {
   return res.json();
 }
 
+export async function startMissionRehearsal(waypoints: Waypoint[], north: number, east: number) {
+  const response = await fetch(`${BASE_URL}/api/simulator/rehearsal`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ waypoints, wind_north_mps: north, wind_east_mps: east }),
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    throw new Error(typeof result.detail === 'string' ? result.detail : 'Check waypoint altitude and wind inputs.');
+  }
+  return result;
+}
+
+export async function uploadRemoteRehearsalRoute(waypoints: Waypoint[], north: number, east: number) {
+  const response = await fetch(`${BASE_URL}/api/simulator/remote-rehearsal/upload`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ waypoints, wind_north_mps: north, wind_east_mps: east }),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(typeof result.detail === 'string' ? result.detail : 'Remote simulator route upload failed.');
+  }
+  return result;
+}
+
+export async function startRemoteRehearsal(north: number, east: number) {
+  const response = await fetch(`${BASE_URL}/api/simulator/remote-rehearsal/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ wind_north_mps: north, wind_east_mps: east }),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(typeof result.detail === 'string' ? result.detail : 'Remote simulator preflight or start failed.');
+  }
+  return result;
+}
+
+export async function resetConnectionSession(): Promise<any> {
+  const res = await fetch(`${BASE_URL}/api/config/session/reset`, {
+    method: 'POST',
+  });
+  if (!res.ok) throw new Error('Failed to reset connection session');
+  return res.json();
+}
+
 export async function startSimulator(rateHz = 10.0): Promise<any> {
   const res = await fetch(`${BASE_URL}/api/simulator/start`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ rate_hz: rateHz }),
   });
-  if (!res.ok) throw new Error('Failed to start simulator');
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Failed to start simulator' }));
+    throw new Error(err.detail || 'Failed to start simulator');
+  }
   return res.json();
 }
 
@@ -165,7 +215,10 @@ export async function injectSimulatorFault(mode: string, param?: any): Promise<a
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mode, param }),
   });
-  if (!res.ok) throw new Error('Failed to inject fault');
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Failed to inject fault' }));
+    throw new Error(err.detail || 'Failed to inject fault');
+  }
   return res.json();
 }
 
@@ -274,7 +327,10 @@ export async function startTelemetryReplay(missionId: string, speed = 1.0): Prom
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mission_id: missionId, speed }),
   });
-  if (!res.ok) throw new Error('Failed to start telemetry replay');
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Failed to start telemetry replay' }));
+    throw new Error(err.detail || 'Failed to start telemetry replay');
+  }
   return res.json();
 }
 
