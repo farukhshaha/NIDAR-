@@ -67,7 +67,9 @@ async def test_global_position_int_scaling_and_normalization():
         assert state.gps.heading_deg == 168.5
         assert state.gps.valid is True
         assert state.gps.is_stale is False
-        assert state.gps.gps_fix is True
+        assert state.gps.gps_fix is False
+        assert state.gps.fix_type is None
+        assert state.gps.satellites is None
 
         assert state.velocity.ground_speed_mps == 13.0
         assert state.velocity.vertical_speed_mps == 2.5

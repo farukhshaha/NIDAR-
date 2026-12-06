@@ -4,7 +4,36 @@ import { useDataHealthStore } from '../stores/useDataHealthStore';
 import { useAlertStore } from '../stores/useAlertStore';
 import { useMissionStore } from '../stores/useMissionStore';
 import { resolveEffectiveLatency } from '../utils/latency';
-import { startSimulator, stopSimulator } from './apiService';
+import { fetchHealth } from './apiService';
+import type { ConnectionStatus, TelemetrySource, VehicleLinkStatus } from '../types/telemetry';
+
+function mapHealthToVehicleStatus(status?: ConnectionStatus): VehicleLinkStatus {
+  switch (status) {
+    case 'LIVE':
+    case 'CONNECTED':
+      return 'LIVE';
+    case 'DEGRADED':
+      return 'DEGRADED';
+    case 'STALE':
+      return 'STALE';
+    default:
+      return 'DISCONNECTED';
+  }
+}
+
+function normalizeTelemetrySource(source?: string | null): TelemetrySource {
+  if (
+    source === 'HARDWARE' ||
+    source === 'SIMULATOR' ||
+    source === 'REMOTE_SIMULATOR' ||
+    source === 'REPLAY' ||
+    source === 'MOCK_GNSS' ||
+    source === 'UNKNOWN'
+  ) {
+    return source;
+  }
+  return 'UNKNOWN';
+}
 
 class TelemetryWebSocketClient {
   private socket: WebSocket | null = null;
@@ -19,8 +48,12 @@ class TelemetryWebSocketClient {
   public connect(isAutoRetry = false): void {
     if (this.socket && (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)) {
       if (!isAutoRetry) {
-        useConnectionStore.getState().setWsConnected(true);
-        startSimulator().catch((e) => console.warn('Could not start simulator on explicit connect:', e));
+        useConnectionStore
+          .getState()
+          .setWsStatus(this.socket.readyState === WebSocket.OPEN ? 'CONNECTED' : 'CONNECTING');
+        useConnectionStore
+          .getState()
+          .setWsConnected(this.socket.readyState === WebSocket.OPEN);
       }
       return;
     }
@@ -32,13 +65,13 @@ class TelemetryWebSocketClient {
       this.retryDelayMs = this.initialRetryDelayMs;
       this.consecutiveFailures = 0;
       useConnectionStore.getState().resetReconnect();
-      useConnectionStore.getState().setStatus('CONNECTING');
+      useConnectionStore.getState().setWsStatus('CONNECTING');
     } else {
-      // Scheduled background retry: display RECONNECTING only if actively attempting, otherwise keep calm DISCONNECTED
+      // Scheduled background retry updates browser WS status only (never vehicle or simulator state)
       if (this.consecutiveFailures > 2) {
-        useConnectionStore.getState().setStatus('RECONNECTING');
+        useConnectionStore.getState().setWsStatus('RECONNECTING');
       } else {
-        useConnectionStore.getState().setStatus('CONNECTING');
+        useConnectionStore.getState().setWsStatus('CONNECTING');
       }
     }
 
@@ -51,15 +84,40 @@ class TelemetryWebSocketClient {
 
       this.socket.onopen = () => {
         useConnectionStore.getState().setWsConnected(true);
-        useConnectionStore.getState().setStatus('CONNECTED');
+        useConnectionStore.getState().setWsStatus('CONNECTED');
         useConnectionStore.getState().resetReconnect();
         this.retryDelayMs = this.initialRetryDelayMs;
         this.consecutiveFailures = 0;
 
+        fetchHealth()
+          .then((h) => {
+            const conn = useConnectionStore.getState();
+            if (h?.operation_mode) conn.setOperationMode(h.operation_mode);
+            if (h?.vehicle_source) conn.setVehicleSource(h.vehicle_source);
+            if (h?.connection_stage) conn.setConnectionStage(h.connection_stage);
+            if (h?.data_source) conn.setDataSource(normalizeTelemetrySource(h.data_source));
+            if (h?.mock_gnss_active !== undefined) conn.setMockGnssActive(Boolean(h.mock_gnss_active));
+            if (h?.mission_upload_state === 'UPLOADED') {
+              useMissionStore.getState().setUploadStatus('ACKNOWLEDGED', 'Vehicle accepted uploaded mission.');
+            } else if (h?.mission_upload_state === 'IDLE') {
+              useMissionStore.getState().setUploadStatus('NOT_UPLOADED', '');
+            }
+            conn.setIdentityInfo({
+              expectedSystemId: h?.expected_system_id ?? 1,
+              expectedComponentId: h?.expected_component_id ?? 1,
+              observedSystemId: h?.observed_system_id ?? null,
+              observedComponentId: h?.observed_component_id ?? null,
+              observedEndpoint: h?.observed_endpoint ?? null,
+              identityMismatch: Boolean(h?.identity_mismatch),
+              mismatchReason: h?.mismatch_reason ?? null,
+            });
+          })
+          .catch(() => {});
+
         useAlertStore.getState().addAlert({
           type: 'INFO',
-          title: 'STREAM CONNECTED',
-          message: 'Real-time telemetry WebSocket link established.',
+          title: 'BROWSER WS CONNECTED',
+          message: 'Browser WebSocket link to GCS backend established (vehicle telemetry tracked separately).',
         });
 
         // Start ping keepalive every 15 seconds
@@ -97,8 +155,24 @@ class TelemetryWebSocketClient {
                   jitter
                 );
                 useDataHealthStore.getState().setHealth(msg.telemetry.data_health);
-                useConnectionStore.getState().setStatus(msg.telemetry.data_health.status);
+                useConnectionStore
+                  .getState()
+                  .setVehicleStatus(mapHealthToVehicleStatus(msg.telemetry.data_health.status));
               }
+              const conn = useConnectionStore.getState();
+              conn.setDataSource(normalizeTelemetrySource(msg.telemetry.data_source));
+              if (msg.telemetry.vehicle_source) conn.setVehicleSource(msg.telemetry.vehicle_source);
+              if (msg.telemetry.connection_stage) conn.setConnectionStage(msg.telemetry.connection_stage);
+              conn.setIdentityInfo({
+                expectedSystemId: msg.telemetry.expected_system_id ?? 1,
+                expectedComponentId: msg.telemetry.expected_component_id ?? 1,
+                observedSystemId: msg.telemetry.observed_system_id ?? null,
+                observedComponentId: msg.telemetry.observed_component_id ?? null,
+                observedEndpoint: msg.telemetry.observed_endpoint ?? null,
+                identityMismatch: Boolean(msg.telemetry.identity_mismatch),
+                mismatchReason: msg.telemetry.mismatch_reason ?? null,
+              });
+              conn.setMockGnssActive(Boolean(msg.telemetry.mock_gnss_active));
               useTelemetryStore.getState().setTelemetry(msg.telemetry);
               // Record flight trail breadcrumb point from verified GPS
               const lat = msg.telemetry.gps?.latitude ?? msg.telemetry.position?.latitude;
@@ -126,18 +200,49 @@ class TelemetryWebSocketClient {
             }
           } else if (msg.type === 'MISSION_UPLOAD_STATUS') {
             const statusMap: Record<string, 'NOT_UPLOADED' | 'UPLOADING' | 'UPLOAD_SUCCESSFUL' | 'UPLOAD_FAILED' | 'ACKNOWLEDGED'> = {
+              'NOT_UPLOADED': 'NOT_UPLOADED',
+              'UPLOAD_STARTED': 'UPLOADING',
+              'UPLOADING': 'UPLOADING',
               'IN_PROGRESS': 'UPLOADING',
               'COMPLETED': 'UPLOAD_SUCCESSFUL',
+              'UPLOAD_FAILED': 'UPLOAD_FAILED',
               'FAILED': 'UPLOAD_FAILED',
               'ACKNOWLEDGED': 'ACKNOWLEDGED',
             };
             const mappedStatus = statusMap[msg.status] || 'UPLOADING';
-            useMissionStore.getState().setUploadStatus(mappedStatus, msg.detail || '');
+            const detailText = msg.message || msg.detail || '';
+            useMissionStore.getState().setUploadStatus(mappedStatus, detailText);
             useAlertStore.getState().addAlert({
-              type: msg.status === 'COMPLETED' ? 'INFO' : msg.status === 'FAILED' ? 'WARNING' : 'INFO',
+              type: msg.status === 'FAILED' || msg.status === 'UPLOAD_FAILED' ? 'WARNING' : 'INFO',
               title: `MISSION UPLOAD ${msg.status}`,
-              message: msg.detail || `Upload state: ${msg.status}`,
+              message: detailText || `Upload state: ${msg.status}`,
             });
+          } else if (msg.type === 'SESSION_RESET') {
+            const conn = useConnectionStore.getState();
+            useTelemetryStore.getState().resetTelemetry();
+            if (msg.telemetry) {
+              useTelemetryStore.getState().setTelemetry(msg.telemetry);
+              if (msg.telemetry.data_health) {
+                useDataHealthStore.getState().setHealth(msg.telemetry.data_health);
+              }
+              if (msg.telemetry.vehicle_source) conn.setVehicleSource(msg.telemetry.vehicle_source);
+              if (msg.telemetry.connection_stage) conn.setConnectionStage(msg.telemetry.connection_stage);
+              conn.setIdentityInfo({
+                expectedSystemId: msg.telemetry.expected_system_id ?? 1,
+                expectedComponentId: msg.telemetry.expected_component_id ?? 1,
+                observedSystemId: null,
+                observedComponentId: null,
+                observedEndpoint: null,
+                identityMismatch: false,
+                mismatchReason: null,
+              });
+            }
+            conn.setVehicleStatus('DISCONNECTED');
+            conn.setDataSource('UNKNOWN');
+            useMissionStore.getState().clearFlightTrail();
+            useMissionStore.getState().setUploadStatus('NOT_UPLOADED', msg.reason || '');
+            useMissionStore.getState().setMissionProgress(null);
+            useMissionStore.getState().setCurrentWaypointIndex(0);
           } else if (msg.type === 'HOME_POSITION') {
             if (msg.latitude !== undefined && msg.longitude !== undefined) {
               useMissionStore.getState().setHomePosition({
@@ -169,9 +274,35 @@ class TelemetryWebSocketClient {
               });
             }
           } else if (msg.type === 'HEALTH_UPDATE') {
+            const conn = useConnectionStore.getState();
             if (msg.data_health) {
               useDataHealthStore.getState().setHealth(msg.data_health);
-              useConnectionStore.getState().setStatus(msg.data_health.status);
+              conn.setVehicleStatus(mapHealthToVehicleStatus(msg.data_health.status));
+            }
+            if (msg.data_source !== undefined) {
+              conn.setDataSource(normalizeTelemetrySource(msg.data_source));
+            }
+            if (msg.vehicle_source) conn.setVehicleSource(msg.vehicle_source);
+            if (msg.connection_stage) conn.setConnectionStage(msg.connection_stage);
+            if (msg.expected_system_id !== undefined || msg.identity_mismatch !== undefined) {
+              conn.setIdentityInfo({
+                expectedSystemId: msg.expected_system_id ?? conn.expectedSystemId,
+                expectedComponentId: msg.expected_component_id ?? conn.expectedComponentId,
+                observedSystemId: msg.observed_system_id ?? null,
+                observedComponentId: msg.observed_component_id ?? null,
+                observedEndpoint: msg.observed_endpoint ?? null,
+                identityMismatch: Boolean(msg.identity_mismatch),
+                mismatchReason: msg.mismatch_reason ?? null,
+              });
+            }
+            if (msg.mock_gnss_active !== undefined) {
+              conn.setMockGnssActive(Boolean(msg.mock_gnss_active));
+            }
+          } else if (msg.type === 'REPLAY_STATUS') {
+            if (msg.replay?.is_replaying) {
+              useConnectionStore.getState().setDataSource('REPLAY');
+            } else if (useConnectionStore.getState().dataSource === 'REPLAY') {
+              useConnectionStore.getState().setDataSource('UNKNOWN');
             }
           } else if (msg.type === 'GAP_EVENT') {
             const status = msg.status;
@@ -202,23 +333,31 @@ class TelemetryWebSocketClient {
               message: `Requested retransmission for packets: ${msg.missing_sequences?.join(', ')}`,
             });
           } else if (msg.type === 'COMMAND_STATUS') {
+            const label = msg.outcome_label || msg.status;
             useAlertStore.getState().addAlert({
-              type: msg.status === 'ACKNOWLEDGED' ? 'INFO' : msg.status === 'FAILED' ? 'WARNING' : 'INFO',
-              title: `COMMAND: ${msg.command_name || 'CMD'} ${msg.status}`,
-              message: `Status: ${msg.status} (CMD ID: ${msg.command_id || '--'})`,
+              type: label === 'Rejected' || label === 'Send failed' || msg.status === 'FAILED' ? 'WARNING' : 'INFO',
+              title: `COMMAND: ${msg.command_name || 'CMD'} (${label})`,
+              message: msg.effect_summary || `Status: ${label} (CMD ID: ${msg.command_id || '--'})`,
             });
           } else if (msg.type === 'SYSTEM_EVENT') {
             if (msg.event_type === 'BATTERY_LOW' || msg.event_type === 'BATTERY_CRITICAL') {
               useAlertStore.getState().addAlert({
                 type: 'WARNING',
-                title: msg.event_type,
-                message: `Battery level: ${msg.payload?.percentage}%`,
+                title: msg.event_type === 'BATTERY_CRITICAL' ? 'GCS: BATTERY CRITICAL' : 'GCS: BATTERY LOW',
+                message: `Observed battery threshold (${msg.payload?.percentage}%). Check aircraft mode for reported flight action.`,
               });
             } else if (msg.event_type === 'COMMUNICATION_LOST') {
               useAlertStore.getState().addAlert({
                 type: 'WARNING',
-                title: 'COMMUNICATION LOST',
-                message: 'No telemetry packets received within disconnect timeout.',
+                title: 'VEHICLE LINK LOST',
+                message: 'No vehicle telemetry packets received within disconnect timeout. Current aircraft action: Unknown.',
+              });
+            } else if (msg.event_type === 'VEHICLE_STATUSTEXT' && msg.payload?.text) {
+              const sev = msg.payload?.severity;
+              useAlertStore.getState().addAlert({
+                type: sev !== undefined && sev <= 4 ? 'WARNING' : 'INFO',
+                title: 'VEHICLE STATUS',
+                message: msg.payload.text,
               });
             }
           } else if (msg.type === 'WAYPOINTS_UPDATED') {
@@ -249,14 +388,14 @@ class TelemetryWebSocketClient {
         if (!this.isIntentionallyClosed) {
           this.consecutiveFailures += 1;
           useConnectionStore.getState().incrementReconnect();
-          useConnectionStore.getState().setStatus('DISCONNECTED');
+          useConnectionStore.getState().setWsStatus('DISCONNECTED');
           this.scheduleReconnect();
         }
       };
     } catch (err) {
       console.warn('WebSocket initial connection failed:', err);
       this.consecutiveFailures += 1;
-      useConnectionStore.getState().setStatus('DISCONNECTED');
+      useConnectionStore.getState().setWsStatus('DISCONNECTED');
       this.scheduleReconnect();
     }
   }
@@ -283,7 +422,7 @@ class TelemetryWebSocketClient {
     this.isIntentionallyClosed = true;
     this.consecutiveFailures = 0;
     this.retryDelayMs = this.initialRetryDelayMs;
-    useConnectionStore.getState().setStatus('DISCONNECTING');
+    useConnectionStore.getState().setWsStatus('DISCONNECTING');
 
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -304,9 +443,11 @@ class TelemetryWebSocketClient {
     }
 
     useConnectionStore.getState().setWsConnected(false);
-    useConnectionStore.getState().setStatus('DISCONNECTED');
+    useConnectionStore.getState().setWsStatus('DISCONNECTED');
+    useConnectionStore.getState().setVehicleStatus('DISCONNECTED');
+    useConnectionStore.getState().setDataSource('UNKNOWN');
 
-    // Cleanly reset packet age & transport latency metrics upon manual disconnect
+    // Cleanly reset packet age & transport latency metrics upon manual WS disconnect
     useDataHealthStore.getState().updateHealth({
       status: 'DISCONNECTED',
       transport_latency_ms: null,
@@ -316,37 +457,22 @@ class TelemetryWebSocketClient {
 
     useAlertStore.getState().addAlert({
       type: 'INFO',
-      title: 'STREAM DISCONNECTED',
-      message: 'Telemetry WebSocket connection cleanly stopped by operator.',
+      title: 'BROWSER WS DISCONNECTED',
+      message: 'Browser WebSocket stream stopped by operator (does not stop simulator or vehicle).',
     });
   }
 
   public async toggle(): Promise<void> {
-    const status = useConnectionStore.getState().status;
-    const isStreamActive =
-      status === 'LIVE' ||
-      status === 'CONNECTED' ||
-      status === 'DEGRADED' ||
-      status === 'STALE' ||
-      status === 'CONNECTING' ||
-      status === 'RECONNECTING';
+    const wsStatus = useConnectionStore.getState().wsStatus;
+    const isWsActive =
+      wsStatus === 'CONNECTED' ||
+      wsStatus === 'CONNECTING' ||
+      wsStatus === 'RECONNECTING';
 
-    if (isStreamActive) {
-      useConnectionStore.getState().setStatus('DISCONNECTING');
-      try {
-        await stopSimulator();
-      } catch (err) {
-        console.warn('Could not stop simulator:', err);
-      }
+    if (isWsActive) {
       this.disconnect();
     } else {
-      useConnectionStore.getState().setStatus('CONNECTING');
-      this.connect();
-      try {
-        await startSimulator();
-      } catch (err) {
-        console.warn('Could not start simulator:', err);
-      }
+      this.connect(false);
     }
   }
 }

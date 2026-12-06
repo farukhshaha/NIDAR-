@@ -7,11 +7,25 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, desc
 from pymavlink.dialects.v20 import common as mavlink2
 from app.api.telemetry import get_pipeline
+from app.config import get_settings
 from app.database.models import CommandLog, TelemetryEvent, Mission, current_time_ms
 from app.database.session import AsyncSessionLocal
 
 logger = logging.getLogger("vegapilot.commands")
 router = APIRouter(prefix="/api/commands", tags=["commands"])
+
+SAFETY_COMMANDS = {"RTH", "RTL", "ABORT", "LAND"}
+ROUTINE_MANUAL_COMMANDS = {
+    "ARM",
+    "DISARM",
+    "TAKEOFF",
+    "CRUISE",
+    "LOITER",
+    "DESCEND",
+    "DESCEND_TO_ALT",
+    "HOLD",
+}
+MISSION_COMMANDS = {"MISSION_START"}
 
 
 class SendCommandRequest(BaseModel):
@@ -38,6 +52,8 @@ COMMAND_MAPPING = {
     "DISARM": (mavlink2.MAV_CMD_COMPONENT_ARM_DISARM, 0.0),
     "RTH": (mavlink2.MAV_CMD_NAV_RETURN_TO_LAUNCH, 0.0),
     "RTL": (mavlink2.MAV_CMD_NAV_RETURN_TO_LAUNCH, 0.0),
+    # RED FLAG (Stage 1 audit): LAND and ABORT currently share MAV_CMD_NAV_LAND (CMD 21).
+    # Preserve mapping until firmware-team contract specifies distinct ABORT semantics.
     "LAND": (mavlink2.MAV_CMD_NAV_LAND, 0.0),
     "ABORT": (mavlink2.MAV_CMD_NAV_LAND, 0.0),
     "MISSION_START": (mavlink2.MAV_CMD_MISSION_START, 0.0),
@@ -52,7 +68,7 @@ COMMAND_MAPPING = {
 
 @router.post("/send")
 async def send_operator_command(req: SendCommandRequest) -> Dict[str, Any]:
-    """Dispatches an authentic MAVLink command to the autopilot layer."""
+    """Dispatches an authentic MAVLink command to the autopilot layer with context/phase gating."""
     pipeline = get_pipeline()
     if not pipeline:
         raise HTTPException(status_code=503, detail="Telemetry pipeline is not running")
@@ -64,6 +80,44 @@ async def send_operator_command(req: SendCommandRequest) -> Dict[str, Any]:
             detail=f"Unsupported command: {req.command}. Supported: {list(COMMAND_MAPPING.keys())}",
         )
 
+    st = pipeline.latest_state
+    if pipeline.get_replay_status().get("is_replaying") or st.data_source == "REPLAY":
+        raise HTTPException(
+            status_code=409,
+            detail="Unavailable during historical telemetry replay.",
+        )
+    if st.identity_mismatch:
+        raise HTTPException(
+            status_code=409,
+            detail=st.mismatch_reason or "Vehicle identity mismatch — verify expected system/component IDs.",
+        )
+
+    is_auto_mission = st.flight.mode == "AUTO" or bool(st.mission_progress.is_active)
+    if is_auto_mission and (cmd_upper in ROUTINE_MANUAL_COMMANDS or cmd_upper in MISSION_COMMANDS):
+        raise HTTPException(
+            status_code=409,
+            detail="Unavailable during autonomous mission.",
+        )
+
+    if cmd_upper not in SAFETY_COMMANDS:
+        if st.last_heartbeat_at is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Waiting for vehicle heartbeat.",
+            )
+        if st.data_health.status == "DISCONNECTED":
+            raise HTTPException(
+                status_code=409,
+                detail="Vehicle link is disconnected.",
+            )
+
+    if cmd_upper in MISSION_COMMANDS:
+        if pipeline._mission_upload_state != "UPLOADED" or not pipeline._pending_mission_wps:
+            raise HTTPException(
+                status_code=409,
+                detail="Plan awaiting aircraft acceptance.",
+            )
+
     mav_cmd_id, default_p1 = COMMAND_MAPPING[cmd_upper]
     p1 = req.param1 if req.param1 not in (None, 0.0) else default_p1
     p2 = req.param2 or 0.0
@@ -74,6 +128,11 @@ async def send_operator_command(req: SendCommandRequest) -> Dict[str, Any]:
         param1=p1,
         param2=p2,
     )
+    if cmd_upper in ("ABORT", "LAND"):
+        result["shared_mapping_warning"] = (
+            "ABORT and LAND currently both dispatch MAV_CMD_NAV_LAND (CMD 21); "
+            "awaiting firmware-team contract confirmation."
+        )
     return result
 
 
@@ -81,29 +140,59 @@ async def send_operator_command(req: SendCommandRequest) -> Dict[str, Any]:
 async def get_command_history(
     limit: int = Query(50, ge=1, le=200),
 ) -> List[Dict[str, Any]]:
-    """Returns historical operator commands sent from GCS and their acknowledgment statuses."""
+    """Returns operator commands scoped to the active mission and source/link session."""
     pipeline = get_pipeline()
     mission_id = pipeline.mission_id if pipeline else None
+    session_started_ms = getattr(pipeline, "_session_started_ms", 0) if pipeline else 0
+    settings = get_settings()
 
     async with AsyncSessionLocal() as session:
         query = select(CommandLog).order_by(desc(CommandLog.timestamp)).limit(limit)
         if mission_id:
             query = query.where(CommandLog.mission_id == mission_id)
+        if session_started_ms:
+            query = query.where(CommandLog.timestamp >= session_started_ms)
 
         rows = (await session.execute(query)).scalars().all()
-        return [
-            {
+        items: List[Dict[str, Any]] = []
+        for r in rows:
+            rt = pipeline.get_command_runtime(r.id) if (pipeline and hasattr(pipeline, "get_command_runtime")) else None
+            transport_sent = rt.get("transport_sent") if rt else (False if (r.details and "Transport did not send" in r.details) else True)
+            ack_received = rt.get("ack_received") if rt else (r.status in ("ACKNOWLEDGED", "FAILED") and transport_sent)
+            ack_result = rt.get("ack_result") if rt else (0 if r.status == "ACKNOWLEDGED" else None)
+            effect_observed = bool(rt.get("effect_observed")) if rt else False
+            effect_summary = rt.get("effect_summary") if rt else None
+            if pipeline and hasattr(pipeline, "_classify_command_outcome"):
+                outcome_label = pipeline._classify_command_outcome(
+                    status=r.status,
+                    transport_sent=transport_sent,
+                    ack_received=ack_received,
+                    ack_result=ack_result,
+                    effect_observed=effect_observed,
+                    details=r.details,
+                )
+            else:
+                outcome_label = r.status
+            items.append({
                 "id": r.id,
                 "mission_id": r.mission_id,
                 "command_name": r.command_name,
                 "command_id": r.command_id,
                 "status": r.status,
+                "outcome_label": outcome_label,
+                "transport_sent": transport_sent,
+                "ack_received": ack_received,
+                "ack_result": ack_result,
+                "effect_observed": effect_observed,
+                "effect_summary": effect_summary,
+                "vehicle_source": (rt or {}).get("vehicle_source", settings.vehicle_source),
+                "session_epoch": (rt or {}).get("session_epoch"),
+                "target": (rt or {}).get("target"),
                 "timestamp": r.timestamp,
                 "acknowledged_at": r.acknowledged_at,
                 "details": r.details,
-            }
-            for r in rows
-        ]
+            })
+        return items
 
 
 @router.get("/events")

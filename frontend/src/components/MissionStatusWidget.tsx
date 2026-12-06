@@ -21,11 +21,12 @@ export const MissionStatusWidget: React.FC = () => {
   }
 
   const totalWaypoints = waypoints.length;
-  const currentWpNum = Math.min(Math.max(1, currentWaypointIndex + 1), totalWaypoints || 1);
+  const safeWpIndex = currentWaypointIndex ?? 0;
+  const currentWpNum = totalWaypoints > 0 ? Math.min(Math.max(1, safeWpIndex + 1), totalWaypoints) : 0;
   const progressPercent = totalWaypoints > 0 ? Math.round((currentWpNum / totalWaypoints) * 100) : 0;
 
-  const currentWp = waypoints[currentWaypointIndex] || waypoints[0];
-  const nextWp = waypoints[currentWaypointIndex + 1] || null;
+  const currentWp = waypoints[safeWpIndex] || waypoints[0];
+  const nextWp = waypoints[safeWpIndex + 1] || null;
 
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-lg p-3.5 flex flex-col justify-between">

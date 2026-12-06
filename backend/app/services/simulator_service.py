@@ -23,6 +23,7 @@ class ManagedSimulatorService:
         target_host: str = "127.0.0.1",
         target_port: int = 14550,
         rate_hz: float = 10.0,
+        rehearsal_wind: Optional[tuple[float, float]] = None,
     ) -> bool:
         if self.is_active:
             return True
@@ -32,7 +33,11 @@ class ManagedSimulatorService:
             target_host=target_host,
             target_port=target_port,
             listen_port=14555,
+            bind_host="127.0.0.1",
+            rehearsal=rehearsal_wind is not None,
         )
+        if rehearsal_wind is not None:
+            self.simulator.flight.wind_north_mps, self.simulator.flight.wind_east_mps = rehearsal_wind
         self.simulator.start()
         self.is_active = True
         self._task = asyncio.create_task(self._loop())
@@ -46,6 +51,7 @@ class ManagedSimulatorService:
         self.is_active = False
         if self._task and not self._task.done():
             self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
         if self.simulator:
             self.simulator.stop()
         logger.info("Managed simulator stopped.")
@@ -106,7 +112,13 @@ class ManagedSimulatorService:
     def get_status(self) -> Dict[str, Any]:
         if not self.simulator:
             return {"is_active": False}
+        flight = self.simulator.flight
         return {
+            "rehearsal": flight.rehearsal,
+            "reached_waypoints": flight.current_wp_idx,
+            "waypoint_count": len(flight.mission_waypoints),
+            "wind_north_mps": flight.wind_north_mps,
+            "wind_east_mps": flight.wind_east_mps,
             "is_active": self.is_active,
             "sequence_number": self.simulator.sequence_number,
             "packet_loss_rate": self.simulator.packet_loss_rate,

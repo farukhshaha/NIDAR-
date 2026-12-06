@@ -26,6 +26,7 @@ from app.database.session import AsyncSessionLocal
 from app.mavlink.parser import (
     MavlinkParser,
     extract_flight_mode,
+    extract_mav_state,
     is_vehicle_armed,
     rad_to_deg,
 )
@@ -93,17 +94,21 @@ class TelemetryPipeline:
         self.packet_queue: asyncio.Queue = asyncio.Queue(maxsize=10000)
         self.persistence_queue: asyncio.Queue = asyncio.Queue(maxsize=10000)
 
+        # Session epoch & transfer isolation
+        self._session_epoch: int = 0
+        self._session_started_ms: int = current_time_ms()
+        self._has_telemetry_frames: bool = False
+        self._last_mismatch_log_ts: float = 0.0
+
         # In-memory normalized state (always freshest verified telemetry)
-        self.latest_state = NormalizedTelemetry(
-            drone_id=self.settings.drone_id,
-            received_at=current_time_ms(),
-            processed_at=current_time_ms(),
-        )
+        self.latest_state = self._make_clean_state()
 
         # Operational tasks
         self._worker_task: Optional[asyncio.Task] = None
+        self._event_tasks: set[asyncio.Task] = set()
         self._db_task: Optional[asyncio.Task] = None
         self._health_monitor_task: Optional[asyncio.Task] = None
+        self._gap_db_lock: asyncio.Lock = asyncio.Lock()
         self._last_sender_addr: Optional[Tuple[str, int]] = None
         self._is_active: bool = False
         self._last_ws_broadcast_time: float = 0.0
@@ -119,6 +124,8 @@ class TelemetryPipeline:
         self._battery_warned_low: bool = False
         self._battery_warned_crit: bool = False
         self._prev_conn_status: str = "DISCONNECTED"
+        self._last_heartbeat_at: Optional[int] = None
+        self._last_confirmed_source: str = "UNKNOWN"
 
         # Telemetry Session Replay state
         self._replay_task: Optional[asyncio.Task] = None
@@ -137,13 +144,175 @@ class TelemetryPipeline:
         self._mock_alt: float = 120.0
         self._mock_sats: int = 14
 
-        # MAVLink Mission Protocol state
+        # MAVLink Mission & Command Protocol state
         self._pending_mission_wps: List[Dict[str, Any]] = []
         self._upload_future: Optional[asyncio.Future] = None
+        self._active_upload_target: Optional[Tuple[str, int]] = None
+        self._active_upload_epoch: Optional[int] = None
         self._mission_upload_state: str = "IDLE"
         self._download_future: Optional[asyncio.Future] = None
+        self._active_download_target: Optional[Tuple[str, int]] = None
+        self._active_download_epoch: Optional[int] = None
         self._downloaded_wps: List[Dict[str, Any]] = []
         self._download_total: int = 0
+        self._pending_command_waiters: Dict[Tuple[int, int], asyncio.Future] = {}
+        self._command_runtime: Dict[int, Dict[str, Any]] = {}
+
+    def _make_clean_state(self, *, received_at: Optional[int] = None, processed_at: Optional[int] = None) -> NormalizedTelemetry:
+        active_settings = get_settings()
+        now_ms = current_time_ms()
+        return NormalizedTelemetry(
+            drone_id=active_settings.drone_id,
+            vehicle_source=active_settings.vehicle_source,
+            link_interface=active_settings.telemetry_transport,
+            connection_stage="OFFLINE",
+            expected_system_id=active_settings.expected_system_id,
+            expected_component_id=active_settings.expected_component_id,
+            session_epoch=self._session_epoch,
+            received_at=now_ms if received_at is None else received_at,
+            processed_at=now_ms if processed_at is None else processed_at,
+            mock_gnss_active=getattr(self, "_mock_gnss_enabled", False),
+        )
+
+    def _compute_connection_stage(self) -> str:
+        transport_stats = self.transport.get_stats() if self.transport else {}
+        socket_state = transport_stats.get("socket_state")
+        is_open = bool(
+            self._is_active
+            and transport_stats.get("is_running", True)
+            and (socket_state is None or socket_state == "OPEN")
+        )
+        if not is_open:
+            return "OFFLINE"
+
+        health = self.latest_state.data_health
+        if self._last_heartbeat_at is None:
+            if health.received_packets == 0 and not self.latest_state.identity_mismatch:
+                return "LISTENING"
+            return "WAITING_FOR_HEARTBEAT"
+
+        if health.status == "DISCONNECTED":
+            return "LINK_LOST"
+        if health.status == "STALE":
+            return "STALE"
+        if self._has_telemetry_frames:
+            return "RECEIVING_TELEMETRY"
+        return "VEHICLE_DETECTED"
+
+    def _sync_state_metadata(self) -> None:
+        active_settings = get_settings()
+        self.settings = active_settings
+        self.latest_state.drone_id = active_settings.drone_id
+        self.latest_state.vehicle_source = active_settings.vehicle_source
+        self.latest_state.link_interface = active_settings.telemetry_transport
+        self.latest_state.expected_system_id = active_settings.expected_system_id
+        self.latest_state.expected_component_id = active_settings.expected_component_id
+        self.latest_state.session_epoch = self._session_epoch
+        self.latest_state.connection_stage = self._compute_connection_stage()
+
+    def _resolve_target_addr(self, target_addr: Optional[Tuple[str, int]] = None) -> Tuple[str, int]:
+        if target_addr is not None:
+            return target_addr
+        active_settings = get_settings()
+        if active_settings.vehicle_source == "LOCAL_SIMULATOR" and active_settings.operation_mode == "SIMULATOR":
+            from app.services.simulator_service import get_simulator_service
+            sim = get_simulator_service().simulator
+            if sim and sim.is_running:
+                return (sim.bind_host if sim.bind_host not in ("0.0.0.0", "") else "127.0.0.1", sim.listen_port)
+            if self._last_sender_addr is not None:
+                return self._last_sender_addr
+            if active_settings.drone_ip in ("127.0.0.1", "localhost"):
+                return (active_settings.drone_ip, 14555 if active_settings.drone_port == 14550 else active_settings.drone_port)
+        return (active_settings.drone_ip, active_settings.drone_port)
+
+    @staticmethod
+    def _is_matching_transfer_sender(
+        sender_addr: Tuple[str, int], expected_target: Optional[Tuple[str, int]]
+    ) -> bool:
+        if expected_target is None:
+            return True
+        if sender_addr[0] != expected_target[0]:
+            return False
+        if sender_addr[0] in ("127.0.0.1", "::1", "localhost"):
+            return sender_addr[1] == expected_target[1]
+        return True
+
+    def _clear_pending_transfers(self) -> None:
+        if self._upload_future and not self._upload_future.done():
+            self._upload_future.cancel()
+        if self._download_future and not self._download_future.done():
+            self._download_future.cancel()
+        for fut in self._pending_command_waiters.values():
+            if not fut.done():
+                fut.cancel()
+        self._pending_command_waiters.clear()
+        self._command_runtime.clear()
+        self._pending_mission_wps = []
+        self._upload_future = None
+        self._active_upload_target = None
+        self._active_upload_epoch = None
+        self._mission_upload_state = "IDLE"
+        self._download_future = None
+        self._active_download_target = None
+        self._active_download_epoch = None
+        self._downloaded_wps = []
+        self._download_total = 0
+
+    def _drain_packet_queue(self) -> None:
+        while not self.packet_queue.empty():
+            try:
+                self.packet_queue.get_nowait()
+                self.packet_queue.task_done()
+            except Exception:
+                break
+
+    async def reset_vehicle_session(self, reason: str = "Session reset") -> None:
+        """Clears cached telemetry, readiness, mission acceptance, and pending transfers on source/endpoint/vehicle changes."""
+        self._session_epoch += 1
+        self._session_started_ms = current_time_ms()
+        self._clear_pending_transfers()
+        self._drain_packet_queue()
+
+        self.reliability = TelemetryReliabilityEngine(mission_id=self.mission_id)
+        self.reliability.set_recovery_sender(self._send_recovery_request)
+        self.reliability.register_gap_callback(self._on_gap_status_change)
+
+        self._prev_armed = None
+        self._prev_flight_mode = None
+        self._prev_conn_status = "DISCONNECTED"
+        self._last_heartbeat_at = None
+        self._last_confirmed_source = "UNKNOWN"
+        self._last_sender_addr = None
+        self._has_telemetry_frames = False
+        self._battery_warned_low = False
+        self._battery_warned_crit = False
+
+        self.latest_state = self._make_clean_state(received_at=0, processed_at=0)
+        self._sync_state_metadata()
+
+        await self._persist_mission_upload_status("NOT_UPLOADED")
+        await self.ws_manager.broadcast({
+            "type": "MISSION_UPLOAD_STATUS",
+            "status": "NOT_UPLOADED",
+            "message": f"Cleared previous mission acceptance ({reason}).",
+        })
+        await self.ws_manager.broadcast({
+            "type": "SESSION_RESET",
+            "mission_id": self.mission_id,
+            "session_epoch": self._session_epoch,
+            "reason": reason,
+            "telemetry": self.latest_state.model_dump(),
+        })
+        await self.ws_manager.broadcast({
+            "type": "HEALTH_UPDATE",
+            "mission_id": self.mission_id,
+            "data_health": self.latest_state.data_health.model_dump(),
+            "data_source": self.latest_state.data_source,
+            "connection_stage": self.latest_state.connection_stage,
+            "mock_gnss_active": self.latest_state.mock_gnss_active,
+            "last_heartbeat_at": self.latest_state.last_heartbeat_at,
+        })
+        logger.info(f"Vehicle session reset (epoch={self._session_epoch}): {reason}")
 
     async def start(self) -> None:
         """Initialize workers and start listening."""
@@ -153,6 +322,7 @@ class TelemetryPipeline:
         self._is_active = True
         self.transport.register_callback(self._on_raw_packet_received)
         await self.transport.start()
+        self._sync_state_metadata()
 
         self._worker_task = asyncio.create_task(self._process_packets())
         self._db_task = asyncio.create_task(self._persistence_worker())
@@ -162,42 +332,55 @@ class TelemetryPipeline:
     async def stop(self) -> None:
         """Gracefully shut down pipeline."""
         self._is_active = False
+        self._clear_pending_transfers()
         await self.transport.stop()
+        self._sync_state_metadata()
 
-        tasks = [t for t in (self._worker_task, self._db_task, self._health_monitor_task) if t and not t.done()]
+        tasks = [t for t in (self._worker_task, self._health_monitor_task, self._replay_task) if t and not t.done()]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+        if self._db_task and not self._db_task.done():
+            await self.persistence_queue.put(None)
+            await self._db_task
+        if self._event_tasks:
+            await asyncio.gather(*self._event_tasks, return_exceptions=True)
+
         logger.info("Telemetry Pipeline stopped.")
+
+    def _schedule_event(self, coroutine) -> None:
+        task = asyncio.create_task(coroutine)
+        self._event_tasks.add(task)
+        task.add_done_callback(self._event_tasks.discard)
 
     async def set_active_mission(self, new_mission_id: str) -> None:
         """Switch active mission ID and atomically reset state."""
         self.mission_id = new_mission_id
+        self._session_epoch += 1
+        self._session_started_ms = current_time_ms()
+        self._clear_pending_transfers()
         self.reliability = TelemetryReliabilityEngine(mission_id=new_mission_id)
         self.reliability.set_recovery_sender(self._send_recovery_request)
         self.reliability.register_gap_callback(self._on_gap_status_change)
 
         # Reset normalized runtime state cleanly
-        self.latest_state = NormalizedTelemetry(
-            drone_id=self.settings.drone_id,
-            received_at=0,
-            processed_at=0,
-        )
         self._prev_armed = None
         self._prev_flight_mode = None
         self._prev_conn_status = "DISCONNECTED"
+        self._last_heartbeat_at = None
+        self._last_confirmed_source = "UNKNOWN"
+        self._last_sender_addr = None
+        self._has_telemetry_frames = False
         self._battery_warned_low = False
         self._battery_warned_crit = False
 
+        self.latest_state = self._make_clean_state(received_at=0, processed_at=0)
+        self._sync_state_metadata()
+
         # Drain any residual packet queue
-        while not self.packet_queue.empty():
-            try:
-                self.packet_queue.get_nowait()
-                self.packet_queue.task_done()
-            except Exception:
-                break
+        self._drain_packet_queue()
 
         # Broadcast MISSION_RESET over WebSocket so all clients clear their tracks
         await self.ws_manager.broadcast({
@@ -225,8 +408,54 @@ class TelemetryPipeline:
             return self.transport.get_stats()
         return {}
 
+    def _resolve_data_source(self, sender_addr: Optional[Tuple[str, int]] = None) -> str:
+        """Resolve authoritative telemetry source based on explicit profile, endpoint, and session."""
+        if self._replay_state.get("is_replaying"):
+            return "REPLAY"
+
+        from app.services.simulator_service import get_simulator_service
+        sim_active = get_simulator_service().is_active
+        active_settings = get_settings()
+        op_mode = active_settings.operation_mode
+        vehicle_source = active_settings.vehicle_source
+
+        if sender_addr is not None:
+            sender_host, sender_port = sender_addr[0], sender_addr[1]
+            is_loopback = sender_host in ("127.0.0.1", "::1", "localhost")
+
+            if op_mode == "HARDWARE" or vehicle_source == "REAL_ARIES":
+                if sim_active or self._mock_gnss_enabled:
+                    return "UNKNOWN"
+                if is_loopback and active_settings.drone_ip not in ("127.0.0.1", "localhost"):
+                    return "UNKNOWN"
+                if sender_host == active_settings.drone_ip and (not is_loopback or sender_port == active_settings.drone_port):
+                    return "HARDWARE"
+                return "UNKNOWN"
+
+            if vehicle_source == "REMOTE_SIMULATOR":
+                if sim_active:
+                    return "UNKNOWN"
+                if sender_host == active_settings.drone_ip and (not is_loopback or sender_port == active_settings.drone_port):
+                    return "REMOTE_SIMULATOR"
+                return "UNKNOWN"
+
+            if op_mode == "SIMULATOR":
+                if sim_active or is_loopback:
+                    return "SIMULATOR"
+                return "UNKNOWN"
+
+            if sim_active:
+                return "SIMULATOR"
+            return "UNKNOWN"
+
+        if self._mock_gnss_enabled and self._last_confirmed_source == "UNKNOWN":
+            return "MOCK_GNSS"
+        return self._last_confirmed_source
+
     async def start_replay(self, mission_id: str, speed: float = 1.0) -> Dict[str, Any]:
         """Replay historical flight packets from SQLite back into the pipeline."""
+        if get_settings().operation_mode == "HARDWARE":
+            raise ValueError("Telemetry replay cannot start while operating_mode is HARDWARE.")
         if self._replay_task and not self._replay_task.done():
             self._replay_task.cancel()
 
@@ -237,6 +466,7 @@ class TelemetryPipeline:
             "total": 0,
             "speed": max(0.1, speed),
         }
+        self.latest_state.data_source = "REPLAY"
         self._replay_task = asyncio.create_task(self._replay_worker(mission_id, max(0.1, speed)))
         return self._replay_state
 
@@ -245,9 +475,22 @@ class TelemetryPipeline:
         if self._replay_task and not self._replay_task.done():
             self._replay_task.cancel()
         self._replay_state["is_replaying"] = False
+        self.latest_state.data_source = (
+            "MOCK_GNSS"
+            if self._mock_gnss_enabled and self._last_confirmed_source == "UNKNOWN"
+            else self._last_confirmed_source
+        )
         await self.ws_manager.broadcast({
             "type": "REPLAY_STATUS",
             "replay": self._replay_state,
+        })
+        await self.ws_manager.broadcast({
+            "type": "HEALTH_UPDATE",
+            "mission_id": self.mission_id,
+            "data_health": self.latest_state.data_health.model_dump(),
+            "data_source": self.latest_state.data_source,
+            "mock_gnss_active": self.latest_state.mock_gnss_active,
+            "last_heartbeat_at": self.latest_state.last_heartbeat_at,
         })
         return self._replay_state
 
@@ -268,18 +511,22 @@ class TelemetryPipeline:
             self._replay_state["total"] = total
             if total == 0:
                 self._replay_state["is_replaying"] = False
+                self.latest_state.data_source = self._last_confirmed_source
                 await self.ws_manager.broadcast({"type": "REPLAY_STATUS", "replay": self._replay_state})
                 return
 
             delay = max(0.01, (1.0 / 15.0) / speed)
             for idx, pkt in enumerate(packets):
+                if get_settings().operation_mode == "HARDWARE":
+                    logger.warning("Stopping telemetry replay because operating_mode switched to HARDWARE.")
+                    break
                 self._replay_state["current"] = idx + 1
                 try:
                     payload = json.loads(pkt.payload_json) if pkt.payload_json else {}
                 except Exception:
                     payload = {}
 
-                # Update normalized state
+                # Update normalized state tagged explicitly as REPLAY (never LIVE hardware)
                 self._update_normalized_state(
                     msg_type=pkt.message_type,
                     msg_dict=payload,
@@ -289,7 +536,9 @@ class TelemetryPipeline:
                     recv_ms=pkt.received_at,
                     proc_ms=pkt.processed_at,
                 )
-                self.latest_state.data_health.status = "LIVE"
+                self.latest_state.data_source = "REPLAY"
+                # Keep live vehicle health decoupled from historical replay
+                self.latest_state.data_health = self.reliability.get_data_health()
 
                 # Broadcast tick and replay progress
                 await self._broadcast_telemetry_tick()
@@ -302,24 +551,85 @@ class TelemetryPipeline:
                 await asyncio.sleep(delay)
 
             self._replay_state["is_replaying"] = False
+            self.latest_state.data_source = self._last_confirmed_source
             await self.ws_manager.broadcast({
                 "type": "REPLAY_STATUS",
                 "replay": self._replay_state,
             })
+            await self.ws_manager.broadcast({
+                "type": "HEALTH_UPDATE",
+                "mission_id": self.mission_id,
+                "data_health": self.latest_state.data_health.model_dump(),
+                "data_source": self.latest_state.data_source,
+                "mock_gnss_active": self.latest_state.mock_gnss_active,
+                "last_heartbeat_at": self.latest_state.last_heartbeat_at,
+            })
             logger.info(f"Completed replay of mission {mission_id} ({total} packets)")
         except asyncio.CancelledError:
             self._replay_state["is_replaying"] = False
+            self.latest_state.data_source = self._last_confirmed_source
         except Exception as e:
             logger.error(f"Error during replay: {e}")
             self._replay_state["is_replaying"] = False
+            self.latest_state.data_source = self._last_confirmed_source
+
+    def _record_endpoint_mismatch(self, sender_addr: Tuple[str, int], reason: str) -> None:
+        self.latest_state.observed_endpoint = f"{sender_addr[0]}:{sender_addr[1]}"
+        self.latest_state.identity_mismatch = True
+        self.latest_state.mismatch_reason = reason
+        now_mono = time.monotonic()
+        if now_mono - self._last_mismatch_log_ts >= 2.0:
+            self._last_mismatch_log_ts = now_mono
+            logger.warning(reason)
 
     async def _on_raw_packet_received(
         self, data: bytes, sender_addr: Tuple[str, int], recv_ms: int
     ) -> None:
-        """Callback from transport. Fast non-blocking enqueue."""
+        """Callback from transport. Validates source profile & endpoint before enqueueing."""
+        active_settings = get_settings()
+        vehicle_source = active_settings.vehicle_source
+        op_mode = active_settings.operation_mode
+        sender_host, sender_port = sender_addr[0], sender_addr[1]
+        is_loopback = sender_host in ("127.0.0.1", "::1", "localhost")
+
+        from app.services.simulator_service import get_simulator_service
+        sim_svc = get_simulator_service()
+
+        if op_mode == "HARDWARE" or vehicle_source == "REAL_ARIES":
+            if sim_svc.is_active or (is_loopback and active_settings.drone_ip not in ("127.0.0.1", "localhost")):
+                self._record_endpoint_mismatch(
+                    sender_addr,
+                    f"Blocked non-hardware loopback/simulator packet from {sender_host}:{sender_port} in Real ARIES mode.",
+                )
+                return
+            if sender_host != active_settings.drone_ip or (is_loopback and sender_port != active_settings.drone_port):
+                self._record_endpoint_mismatch(
+                    sender_addr,
+                    f"Endpoint mismatch: received from {sender_host}:{sender_port}, expected ARIES at {active_settings.drone_ip}:{active_settings.drone_port}.",
+                )
+                return
+        elif vehicle_source == "REMOTE_SIMULATOR":
+            if sim_svc.is_active:
+                self._record_endpoint_mismatch(
+                    sender_addr,
+                    "Blocked managed local simulator packet while Remote Simulator profile is selected.",
+                )
+                return
+            if sender_host != active_settings.drone_ip or (is_loopback and sender_port != active_settings.drone_port):
+                self._record_endpoint_mismatch(
+                    sender_addr,
+                    f"Endpoint mismatch: received from {sender_host}:{sender_port}, expected Remote Simulator at {active_settings.drone_ip}:{active_settings.drone_port}.",
+                )
+                return
+        elif op_mode == "SIMULATOR":
+            simulator = sim_svc.simulator
+            if simulator and simulator.is_running and simulator.flight.rehearsal:
+                if sender_addr != ("127.0.0.1", simulator.listen_port):
+                    return
+
         self._last_sender_addr = sender_addr
         try:
-            self.packet_queue.put_nowait((data, sender_addr, recv_ms))
+            self.packet_queue.put_nowait((data, sender_addr, recv_ms, self._session_epoch))
         except asyncio.QueueFull:
             logger.error("Telemetry packet queue full! Dropping packet to prevent backpressure lockup.")
             self.reliability.invalid_packets_count += 1
@@ -331,13 +641,27 @@ class TelemetryPipeline:
                 item = await self.packet_queue.get()
                 if item is None:
                     break
-                data, sender_addr, recv_ms = item
+                if len(item) == 4:
+                    data, sender_addr, recv_ms, pkt_epoch = item
+                else:
+                    data, sender_addr, recv_ms = item
+                    pkt_epoch = self._session_epoch
+
+                if pkt_epoch != self._session_epoch:
+                    self.packet_queue.task_done()
+                    continue
+
                 proc_ms = current_time_ms()
+                active_settings = get_settings()
+                self._sync_state_metadata()
 
                 # Parse packet via MAVLink / JSON
                 parsed_items = self.mav_parser.parse_bytes(data)
 
                 for raw_msg, msg_dict in parsed_items:
+                    if pkt_epoch != self._session_epoch:
+                        break
+
                     if raw_msg == "CORRUPT_BYTES" or (hasattr(raw_msg, "get_type") and raw_msg.get_type() == "BAD_DATA"):
                         self.reliability.process_incoming_packet(
                             source_seq=None,
@@ -347,8 +671,15 @@ class TelemetryPipeline:
                         )
                         continue
 
-                    # Handle Application Recovery Protocol frames
+                    # Handle Application Recovery Protocol frames only where both endpoints support it
                     if raw_msg == "JSON_FRAME" and isinstance(msg_dict, dict):
+                        if (
+                            active_settings.vehicle_source == "REAL_ARIES"
+                            or active_settings.operation_mode == "HARDWARE"
+                            or not active_settings.json_recovery_enabled
+                        ):
+                            logger.warning(f"Ignored JSON recovery frame from {sender_addr} (disabled for current profile).")
+                            continue
                         await self._handle_json_control_frame(msg_dict, recv_ms, proc_ms)
                         continue
 
@@ -356,28 +687,50 @@ class TelemetryPipeline:
                         continue
 
                     msg_type = raw_msg.get_type()
+                    src_sys = raw_msg.get_srcSystem() if hasattr(raw_msg, "get_srcSystem") else 0
+                    src_comp = raw_msg.get_srcComponent() if hasattr(raw_msg, "get_srcComponent") else 0
+
+                    self.latest_state.observed_endpoint = f"{sender_addr[0]}:{sender_addr[1]}"
+                    if src_sys:
+                        self.latest_state.observed_system_id = src_sys
+                    if src_comp:
+                        self.latest_state.observed_component_id = src_comp
+
+                    sys_mismatch = src_sys != 0 and src_sys != active_settings.expected_system_id
+                    comp_mismatch = src_comp != 0 and src_comp != active_settings.expected_component_id
+                    if sys_mismatch or comp_mismatch:
+                        self._record_endpoint_mismatch(
+                            sender_addr,
+                            f"MAVLink ID mismatch: expected sysid={active_settings.expected_system_id} compid={active_settings.expected_component_id}, observed sysid={src_sys} compid={src_comp} from {sender_addr[0]}:{sender_addr[1]}.",
+                        )
+                        continue
+
+                    self.latest_state.identity_mismatch = False
+                    self.latest_state.mismatch_reason = None
+                    if msg_type != "HEARTBEAT":
+                        self._has_telemetry_frames = True
 
                     # Handle MAVLink command acknowledgment
                     if msg_type == "COMMAND_ACK" and isinstance(msg_dict, dict):
                         cmd_ack_id = msg_dict.get("command", 0)
                         cmd_ack_res = msg_dict.get("result", 0)
-                        await self._handle_command_ack(cmd_ack_id, cmd_ack_res, recv_ms)
+                        await self._handle_command_ack(cmd_ack_id, cmd_ack_res, recv_ms, pkt_epoch)
 
                     # Handle MAVLink Mission Protocol messages
                     elif msg_type in ("MISSION_REQUEST", "MISSION_REQUEST_INT") and isinstance(msg_dict, dict):
                         req_seq = msg_dict.get("seq", 0)
-                        await self._handle_mission_request(req_seq)
+                        await self._handle_mission_request(req_seq, sender_addr, pkt_epoch, msg_dict)
 
                     elif msg_type == "MISSION_ACK" and isinstance(msg_dict, dict):
                         ack_type = msg_dict.get("type", 0)
-                        await self._handle_mission_ack(ack_type)
+                        await self._handle_mission_ack(ack_type, sender_addr, pkt_epoch, msg_dict)
 
                     elif msg_type == "MISSION_COUNT" and isinstance(msg_dict, dict):
                         count = msg_dict.get("count", 0)
-                        await self._handle_mission_count_download(count)
+                        await self._handle_mission_count_download(count, sender_addr, pkt_epoch)
 
                     elif msg_type in ("MISSION_ITEM", "MISSION_ITEM_INT") and isinstance(msg_dict, dict):
-                        await self._handle_mission_item_download(msg_dict)
+                        await self._handle_mission_item_download(msg_dict, sender_addr, pkt_epoch)
 
                     # Extract sequence and timestamp
                     # Check if payload contains extended monotonic source sequence
@@ -417,6 +770,10 @@ class TelemetryPipeline:
 
                     # Telemetry state update (skip if out of order or duplicate to avoid overwriting newer state)
                     if not is_dup and not is_ooo and is_valid:
+                        resolved_source = self._resolve_data_source(sender_addr)
+                        self._last_confirmed_source = resolved_source
+                        self.latest_state.data_source = resolved_source
+                        self.latest_state.mock_gnss_active = self._mock_gnss_enabled
                         self._update_normalized_state(
                             msg_type=msg_type,
                             msg_dict=msg_dict or {},
@@ -486,22 +843,25 @@ class TelemetryPipeline:
                         proc_ms=proc_ms,
                     )
                 # Enqueue recovery packet for persistence
-                self.persistence_queue.put_nowait({
-                    "mission_id": self.mission_id,
-                    "drone_id": self.settings.drone_id,
-                    "source_sequence": seq,
-                    "receive_sequence": recv_seq,
-                    "message_type": "RECOVERED_TELEMETRY",
-                    "source_timestamp": payload.get("source_timestamp"),
-                    "received_at": recv_ms,
-                    "processed_at": proc_ms,
-                    "raw_message_type": "RECOVERED_TELEMETRY",
-                    "payload_json": json.dumps(inner_data),
-                    "is_duplicate": False,
-                    "is_out_of_order": False,
-                    "is_recovered": True,
-                    "is_valid": True,
-                })
+                try:
+                    self.persistence_queue.put_nowait({
+                        "mission_id": self.mission_id,
+                        "drone_id": self.settings.drone_id,
+                        "source_sequence": seq,
+                        "receive_sequence": recv_seq,
+                        "message_type": "RECOVERED_TELEMETRY",
+                        "source_timestamp": payload.get("source_timestamp"),
+                        "received_at": recv_ms,
+                        "processed_at": proc_ms,
+                        "raw_message_type": "RECOVERED_TELEMETRY",
+                        "payload_json": json.dumps(inner_data),
+                        "is_duplicate": False,
+                        "is_out_of_order": False,
+                        "is_recovered": True,
+                        "is_valid": True,
+                    })
+                except asyncio.QueueFull:
+                    pass
 
     def _validate_message_fields(self, msg_type: str, msg_dict: Dict[str, Any]) -> bool:
         """Validates physical range constraints on telemetry fields."""
@@ -551,9 +911,21 @@ class TelemetryPipeline:
 
         if msg_type == "HEARTBEAT":
             base_mode = msg_dict.get("base_mode", 0)
-            custom_mode = msg_dict.get("custom_mode", 0)
+            custom_mode = msg_dict.get("custom_mode")
+            raw_sys_status = msg_dict.get("system_status")
+            sys_state = extract_mav_state(raw_sys_status)
+            self._last_heartbeat_at = recv_ms
+            self.latest_state.last_heartbeat_at = recv_ms
             self.latest_state.flight.armed = is_vehicle_armed(base_mode)
             self.latest_state.flight.mode = extract_flight_mode(custom_mode, base_mode)
+            self.latest_state.flight.system_status = sys_state
+            if raw_sys_status in (
+                mavlink2.MAV_STATE_CRITICAL,
+                mavlink2.MAV_STATE_EMERGENCY,
+                mavlink2.MAV_STATE_FLIGHT_TERMINATION,
+            ):
+                self.latest_state.flight.failsafe_active = True
+                self.latest_state.flight.failsafe_reason = f"HEARTBEAT system_status={sys_state}"
 
         elif msg_type == "ATTITUDE":
             self.latest_state.attitude.roll_deg = rad_to_deg(msg_dict.get("roll", 0.0))
@@ -589,15 +961,6 @@ class TelemetryPipeline:
                 self.latest_state.gps.valid = True
                 self.latest_state.gps.is_stale = False
                 self.latest_state.gps.last_update_ms = recv_ms
-                if not self.latest_state.gps.gps_fix:
-                    self.latest_state.gps.gps_fix = True
-                    if self.latest_state.gps.fix_status == "NO_FIX":
-                        self.latest_state.gps.fix_status = "3D_FIX"
-                if self.latest_state.gps.satellites is None or self.latest_state.gps.satellites == 0:
-                    self.latest_state.gps.satellites = 14
-                if self.latest_state.gps.fix_type is None or self.latest_state.gps.fix_type < 2:
-                    self.latest_state.gps.fix_type = 3
-
             vx = msg_dict.get("vx", 0) / 100.0
             vy = msg_dict.get("vy", 0) / 100.0
             vz = msg_dict.get("vz", 0) / 100.0
@@ -631,10 +994,7 @@ class TelemetryPipeline:
             self.latest_state.gps.fix_type = fix_type
             self.latest_state.gps.gps_fix = bool(fix_type >= 2)
             self.latest_state.gps.fix_status = fix_map.get(fix_type, f"FIX_{fix_type}")
-            if sats is not None:
-                self.latest_state.gps.satellites = sats
-            elif fix_type >= 3 and (self.latest_state.gps.satellites is None or self.latest_state.gps.satellites == 0):
-                self.latest_state.gps.satellites = 14
+            self.latest_state.gps.satellites = sats
             self.latest_state.gps.hdop = hdop
             self.latest_state.gps.vdop = vdop
             self.latest_state.gps.last_update_ms = recv_ms
@@ -675,7 +1035,7 @@ class TelemetryPipeline:
                 self.latest_state.home.longitude = h_lon
                 self.latest_state.home.altitude_m = h_alt
                 self.latest_state.home.is_set = True
-                asyncio.create_task(self._persist_home_to_active_mission())
+                self._schedule_event(self._persist_home_to_active_mission())
 
         elif msg_type == "MISSION_CURRENT":
             curr_seq = msg_dict.get("seq", 0)
@@ -700,7 +1060,7 @@ class TelemetryPipeline:
                 pct = min(100.0, round(((reached_seq + 1) / total) * 100.0, 1))
                 self.latest_state.mission_progress.progress_percent = pct
                 self.latest_state.mission_progress.progress_pct = pct
-            asyncio.create_task(self.record_event("WAYPOINT_REACHED", {"sequence": reached_seq}))
+            self._schedule_event(self.record_event("WAYPOINT_REACHED", {"sequence": reached_seq}))
 
         elif msg_type == "SYS_STATUS":
             self.latest_state.battery.percentage = msg_dict.get("battery_remaining")
@@ -718,6 +1078,27 @@ class TelemetryPipeline:
             hdg = msg_dict.get("heading")
             if hdg is not None and self.latest_state.gps.heading_deg is None:
                 self.latest_state.gps.heading_deg = float(hdg)
+
+        elif msg_type == "STATUSTEXT":
+            raw_text = msg_dict.get("text", "")
+            if isinstance(raw_text, (bytes, bytearray)):
+                text = raw_text.decode("utf-8", errors="ignore").rstrip("\x00 ").strip()
+            else:
+                text = str(raw_text).rstrip("\x00 ").strip()
+            sev = msg_dict.get("severity")
+            if text:
+                self.latest_state.last_status_text = text
+                self.latest_state.last_status_severity = sev
+                self._schedule_event(self.record_event("VEHICLE_STATUSTEXT", {"text": text, "severity": sev}))
+                upper_text = text.upper()
+                if "FAILSAFE" in upper_text:
+                    self.latest_state.flight.failsafe_active = True
+                    self.latest_state.flight.failsafe_reason = text
+                if "REHEARSAL COMPLETE" in upper_text or "MISSION COMPLETE" in upper_text:
+                    self.latest_state.mission_progress.mission_state = "COMPLETED"
+                    self.latest_state.mission_progress.is_active = False
+                    self.latest_state.mission_progress.progress_pct = 100.0
+                    self.latest_state.mission_progress.progress_percent = 100.0
 
         elif msg_type == "RECOVERED_TELEMETRY":
             # Merged values from simulator recovery dictionary
@@ -753,7 +1134,7 @@ class TelemetryPipeline:
                 self.latest_state.home.longitude = self.latest_state.gps.longitude
                 self.latest_state.home.altitude_m = self.latest_state.gps.altitude_m
                 self.latest_state.home.is_set = True
-                asyncio.create_task(self._persist_home_to_active_mission())
+                self._schedule_event(self._persist_home_to_active_mission())
 
         # Navigation values derived from verified GPS & Home state
         hdg = self.latest_state.gps.heading_deg if self.latest_state.gps.heading_deg is not None else self.latest_state.attitude.yaw_deg
@@ -783,27 +1164,29 @@ class TelemetryPipeline:
         health = self.reliability.get_data_health()
         health.processing_latency_ms = max(0.0, float(proc_ms - recv_ms))
         self.latest_state.data_health = health
+        self._sync_state_metadata()
+        self._update_command_effects(recv_ms)
 
         # Track transitions for real event logging
         if self.latest_state.flight.armed is not None and self.latest_state.flight.armed != self._prev_armed:
             if self._prev_armed is not None:
                 ev_name = "VEHICLE_ARMED" if self.latest_state.flight.armed else "VEHICLE_DISARMED"
-                asyncio.create_task(self.record_event(ev_name, {"mode": self.latest_state.flight.mode}))
+                self._schedule_event(self.record_event(ev_name, {"mode": self.latest_state.flight.mode}))
             self._prev_armed = self.latest_state.flight.armed
 
         if self.latest_state.flight.mode and self.latest_state.flight.mode != self._prev_flight_mode:
             if self._prev_flight_mode is not None:
-                asyncio.create_task(self.record_event("FLIGHT_MODE_CHANGED", {"old_mode": self._prev_flight_mode, "new_mode": self.latest_state.flight.mode}))
+                self._schedule_event(self.record_event("FLIGHT_MODE_CHANGED", {"old_mode": self._prev_flight_mode, "new_mode": self.latest_state.flight.mode}))
             self._prev_flight_mode = self.latest_state.flight.mode
 
         bat_pct = self.latest_state.battery.percentage
         if bat_pct is not None:
             if bat_pct <= 15.0 and not self._battery_warned_crit:
                 self._battery_warned_crit = True
-                asyncio.create_task(self.record_event("BATTERY_CRITICAL", {"percentage": bat_pct, "voltage": self.latest_state.battery.voltage_v}))
+                self._schedule_event(self.record_event("BATTERY_CRITICAL", {"percentage": bat_pct, "voltage": self.latest_state.battery.voltage_v}))
             elif bat_pct <= 25.0 and not self._battery_warned_low:
                 self._battery_warned_low = True
-                asyncio.create_task(self.record_event("BATTERY_LOW", {"percentage": bat_pct, "voltage": self.latest_state.battery.voltage_v}))
+                self._schedule_event(self.record_event("BATTERY_LOW", {"percentage": bat_pct, "voltage": self.latest_state.battery.voltage_v}))
 
     async def record_event(self, event_type: str, payload: Dict[str, Any]) -> None:
         """Persists a real system event to SQLite and broadcasts over WebSocket."""
@@ -829,17 +1212,129 @@ class TelemetryPipeline:
             "payload": payload,
         })
 
-    async def _handle_command_ack(self, command_id: int, result: int, recv_ms: int) -> None:
-        """Handles MAVLink COMMAND_ACK frame and updates command status."""
+    @staticmethod
+    def _classify_command_outcome(
+        *,
+        status: str,
+        transport_sent: Optional[bool] = None,
+        ack_received: Optional[bool] = None,
+        ack_result: Optional[int] = None,
+        effect_observed: bool = False,
+        details: Optional[str] = None,
+    ) -> str:
+        if transport_sent is False or (details and "Transport did not send" in details):
+            return "Send failed"
+        if status == "TIMEOUT":
+            return "No reply"
+        if status == "FAILED" or (ack_received and ack_result is not None and ack_result != 0):
+            return "Rejected"
+        if status == "ACKNOWLEDGED":
+            return "Effect observed" if effect_observed else "Accepted"
+        return "Sent"
+
+    def _snapshot_command_baseline(self) -> Dict[str, Any]:
+        return {
+            "armed": self.latest_state.flight.armed,
+            "mode": self.latest_state.flight.mode,
+            "rel_alt": self.latest_state.position.relative_altitude_m,
+            "alt": self.latest_state.position.altitude_m,
+            "speed": self.latest_state.velocity.ground_speed_mps,
+        }
+
+    def _check_command_effect_match(self, command_name: str, baseline: Dict[str, Any]) -> Optional[str]:
+        st = self.latest_state
+        cmd = command_name.upper()
+        if cmd == "ARM" and st.flight.armed is True:
+            return "Telemetry confirmed vehicle ARMED"
+        if cmd == "DISARM" and st.flight.armed is False:
+            return "Telemetry confirmed vehicle DISARMED"
+        if cmd in ("RTH", "RTL") and st.flight.mode == "RTL":
+            return "Telemetry confirmed RTL mode"
+        if cmd in ("ABORT", "LAND") and st.flight.mode == "LAND":
+            return "Telemetry confirmed LAND mode"
+        if cmd == "MISSION_START" and (st.flight.mode == "AUTO" or bool(st.mission_progress.is_active)):
+            return "Telemetry confirmed AUTO mission execution"
+        if cmd == "LOITER" and st.flight.mode == "LOITER":
+            return "Telemetry confirmed LOITER mode"
+        if cmd == "TAKEOFF" and st.flight.armed is True and (st.position.relative_altitude_m or 0.0) >= 1.0:
+            return f"Telemetry confirmed climb ({st.position.relative_altitude_m:.1f}m rel)"
+        if cmd == "CRUISE":
+            base_spd = baseline.get("speed")
+            cur_spd = st.velocity.ground_speed_mps
+            if cur_spd is not None and (base_spd is None or abs(cur_spd - base_spd) >= 1.0) and cur_spd >= 1.0:
+                return f"Telemetry confirmed ground speed {cur_spd:.1f} m/s"
+        if cmd in ("DESCEND", "DESCEND_TO_ALT"):
+            base_alt = baseline.get("alt")
+            cur_alt = st.position.altitude_m
+            if base_alt is not None and cur_alt is not None and (base_alt - cur_alt) >= 1.0:
+                return f"Telemetry confirmed descent ({cur_alt:.1f}m MSL)"
+        return None
+
+    def _update_command_effects(self, recv_ms: int) -> None:
+        """Evaluates follow-up telemetry state changes for accepted commands in the active session."""
+        if self.latest_state.data_health.status == "DISCONNECTED" or self.get_replay_status().get("is_replaying"):
+            return
+        for cmd_db_id, entry in list(self._command_runtime.items()):
+            if entry.get("session_epoch") != self._session_epoch:
+                continue
+            if not entry.get("transport_sent") or not entry.get("ack_received"):
+                continue
+            if entry.get("ack_result") != 0 or entry.get("effect_observed"):
+                continue
+            # Require telemetry arriving at or after command dispatch before claiming effect
+            if recv_ms < entry.get("timestamp", 0):
+                continue
+            summary = self._check_command_effect_match(entry["command_name"], entry.get("baseline", {}))
+            if summary:
+                entry["effect_observed"] = True
+                entry["effect_summary"] = summary
+                self._schedule_event(
+                    self.ws_manager.broadcast({
+                        "type": "COMMAND_STATUS",
+                        "id": cmd_db_id,
+                        "command_name": entry["command_name"],
+                        "command_id": entry["command_id"],
+                        "status": "ACKNOWLEDGED",
+                        "outcome_label": "Effect observed",
+                        "effect_observed": True,
+                        "effect_summary": summary,
+                        "timestamp": recv_ms,
+                    })
+                )
+
+    def get_command_runtime(self, cmd_db_id: int) -> Optional[Dict[str, Any]]:
+        entry = self._command_runtime.get(cmd_db_id)
+        if entry and entry.get("session_epoch") == self._session_epoch:
+            return entry
+        return None
+
+    async def _handle_command_ack(
+        self, command_id: int, result: int, recv_ms: int, pkt_epoch: Optional[int] = None
+    ) -> None:
+        """Handles MAVLink COMMAND_ACK frame matching active session and pending command."""
+        if pkt_epoch is not None and pkt_epoch != self._session_epoch:
+            logger.warning(f"Ignored stale COMMAND_ACK (epoch {pkt_epoch} != {self._session_epoch})")
+            return
+
         is_accepted = (result == 0)
         new_status = "ACKNOWLEDGED" if is_accepted else "FAILED"
         logger.info(f"[COMMAND ACK] Received ACK for command {command_id}: {new_status} (result={result})")
 
+        waiter = self._pending_command_waiters.pop((self._session_epoch, command_id), None)
+        if waiter and not waiter.done():
+            waiter.set_result(result)
+
+        cmd_log = None
         async with AsyncSessionLocal() as session:
             try:
                 res = await session.execute(
                     select(CommandLog)
-                    .where(CommandLog.mission_id == self.mission_id, CommandLog.command_id == command_id)
+                    .where(
+                        CommandLog.mission_id == self.mission_id,
+                        CommandLog.command_id == command_id,
+                        CommandLog.status == "SENT",
+                        CommandLog.timestamp >= self._session_started_ms,
+                    )
                     .order_by(desc(CommandLog.timestamp))
                     .limit(1)
                 )
@@ -847,27 +1342,54 @@ class TelemetryPipeline:
                 if cmd_log:
                     cmd_log.status = new_status
                     cmd_log.acknowledged_at = recv_ms
-                    cmd_log.details = f"MAV_RESULT: {result}"
+                    cmd_log.details = f"MAV_RESULT: {result} ({'Accepted' if is_accepted else 'Rejected'})"
                     await session.commit()
+                else:
+                    logger.warning(
+                        f"Ignored unsolicited/late COMMAND_ACK for command {command_id} (no matching SENT command in active session)."
+                    )
+                    return
             except Exception as e:
                 logger.error(f"Error updating command log: {e}")
 
+        if cmd_log is not None:
+            rt = self._command_runtime.get(cmd_log.id)
+            if rt is not None and rt.get("session_epoch") == self._session_epoch:
+                rt["ack_received"] = True
+                rt["ack_result"] = result
+
+        outcome_label = "Accepted" if is_accepted else "Rejected"
         await self.ws_manager.broadcast({
             "type": "COMMAND_STATUS",
+            "id": cmd_log.id if cmd_log else None,
+            "command_name": cmd_log.command_name if cmd_log else None,
             "command_id": command_id,
             "status": new_status,
             "result": result,
+            "outcome_label": outcome_label,
+            "effect_observed": False,
             "timestamp": recv_ms,
         })
         await self.record_event(
             event_type="COMMAND_ACKNOWLEDGED" if is_accepted else "COMMAND_FAILED",
-            payload={"command_id": command_id, "result": result, "status": new_status},
+            payload={"command_id": command_id, "result": result, "status": new_status, "outcome_label": outcome_label},
         )
 
     async def send_mavlink_command(
-        self, command_name: str, command_id: int, param1: float = 0.0, param2: float = 0.0
+        self,
+        command_name: str,
+        command_id: int,
+        param1: float = 0.0,
+        param2: float = 0.0,
+        target_addr: Optional[Tuple[str, int]] = None,
+        *,
+        param3: float = 0.0,
+        param5: float = 0.0,
+        param6: float = 0.0,
+        wait_for_ack_timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Dispatches an authentic MAVLink COMMAND_LONG frame over UDP."""
+        """Dispatches an authentic MAVLink COMMAND_LONG frame over transport."""
+        active_settings = get_settings()
         now_ms = current_time_ms()
         async with AsyncSessionLocal() as session:
             cmd_log = CommandLog(
@@ -882,30 +1404,84 @@ class TelemetryPipeline:
             await session.commit()
             cmd_id_db = cmd_log.id
 
+        # Never alter standard command params for REAL_ARIES hardware
+        is_rehearsal_sim = active_settings.vehicle_source != "REAL_ARIES" and active_settings.operation_mode != "HARDWARE"
         cmd_msg = self.mav_parser.mav.command_long_encode(
-            target_system=1,
-            target_component=1,
+            target_system=active_settings.expected_system_id,
+            target_component=active_settings.expected_component_id,
             command=command_id,
             confirmation=0,
             param1=param1,
             param2=param2,
-            param3=0.0,
+            param3=param3 if is_rehearsal_sim else 0.0,
             param4=0.0,
-            param5=0.0,
-            param6=0.0,
+            param5=param5 if is_rehearsal_sim else 0.0,
+            param6=param6 if is_rehearsal_sim else 0.0,
             param7=0.0,
         )
         packed_bytes = cmd_msg.pack(self.mav_parser.mav)
 
-        target_addr = (
-            self.settings.drone_ip,
-            14555 if self.settings.drone_ip in ("127.0.0.1", "localhost") else self.settings.telemetry_port,
-        )
-        if self._last_sender_addr:
-            target_addr = self._last_sender_addr
+        resolved_target = self._resolve_target_addr(target_addr)
+        target_str = f"{resolved_target[0]}:{resolved_target[1]}"
+        baseline = self._snapshot_command_baseline()
 
-        logger.info(f"Sending MAVLink command {command_name} (ID: {command_id}) to {target_addr}")
-        await self.transport.send(packed_bytes, target_addr)
+        waiter: Optional[asyncio.Future] = None
+        waiter_key = (self._session_epoch, command_id)
+        if wait_for_ack_timeout is not None and wait_for_ack_timeout > 0:
+            waiter = asyncio.get_running_loop().create_future()
+            self._pending_command_waiters[waiter_key] = waiter
+
+        logger.info(f"Sending MAVLink command {command_name} (ID: {command_id}) to {resolved_target}")
+        if not await self.transport.send(packed_bytes, resolved_target):
+            self._pending_command_waiters.pop(waiter_key, None)
+            self._command_runtime[cmd_id_db] = {
+                "session_epoch": self._session_epoch,
+                "vehicle_source": active_settings.vehicle_source,
+                "target": target_str,
+                "command_name": command_name,
+                "command_id": command_id,
+                "timestamp": now_ms,
+                "transport_sent": False,
+                "ack_received": False,
+                "ack_result": None,
+                "effect_observed": False,
+                "effect_summary": None,
+                "baseline": baseline,
+            }
+            async with AsyncSessionLocal() as session:
+                row = await session.get(CommandLog, cmd_id_db)
+                if row:
+                    row.status = "FAILED"
+                    row.details = "Transport did not send command"
+                    await session.commit()
+            return {
+                "id": cmd_id_db,
+                "command_name": command_name,
+                "command_id": command_id,
+                "status": "FAILED",
+                "outcome_label": "Send failed",
+                "transport_sent": False,
+                "ack_received": False,
+                "effect_observed": False,
+                "vehicle_source": active_settings.vehicle_source,
+                "target": target_str,
+                "timestamp": now_ms,
+            }
+
+        self._command_runtime[cmd_id_db] = {
+            "session_epoch": self._session_epoch,
+            "vehicle_source": active_settings.vehicle_source,
+            "target": target_str,
+            "command_name": command_name,
+            "command_id": command_id,
+            "timestamp": now_ms,
+            "transport_sent": True,
+            "ack_received": False,
+            "ack_result": None,
+            "effect_observed": False,
+            "effect_summary": None,
+            "baseline": baseline,
+        }
 
         await self.ws_manager.broadcast({
             "type": "COMMAND_STATUS",
@@ -913,31 +1489,87 @@ class TelemetryPipeline:
             "command_name": command_name,
             "command_id": command_id,
             "status": "SENT",
+            "outcome_label": "Sent",
+            "transport_sent": True,
+            "ack_received": False,
+            "effect_observed": False,
             "timestamp": now_ms,
         })
         await self.record_event(
             event_type="COMMAND_SENT",
-            payload={"command_name": command_name, "command_id": command_id, "params": [param1, param2]},
+            payload={"command_name": command_name, "command_id": command_id, "params": [param1, param2], "target": target_str},
         )
+
+        ack_result: Optional[int] = None
+        if waiter is not None and wait_for_ack_timeout is not None:
+            try:
+                ack_result = await asyncio.wait_for(waiter, timeout=wait_for_ack_timeout)
+            except asyncio.TimeoutError:
+                self._pending_command_waiters.pop(waiter_key, None)
+                return {
+                    "id": cmd_id_db,
+                    "command_name": command_name,
+                    "command_id": command_id,
+                    "status": "TIMEOUT",
+                    "outcome_label": "No reply",
+                    "transport_sent": True,
+                    "ack_received": False,
+                    "effect_observed": False,
+                    "vehicle_source": active_settings.vehicle_source,
+                    "target": target_str,
+                    "timestamp": now_ms,
+                }
+
+        rt_now = self.get_command_runtime(cmd_id_db) or {}
+        final_status = "ACKNOWLEDGED" if ack_result == 0 else ("FAILED" if ack_result is not None else "SENT")
         return {
             "id": cmd_id_db,
             "command_name": command_name,
             "command_id": command_id,
-            "status": "SENT",
+            "status": final_status,
+            "outcome_label": self._classify_command_outcome(
+                status=final_status,
+                transport_sent=True,
+                ack_received=ack_result is not None,
+                ack_result=ack_result,
+                effect_observed=bool(rt_now.get("effect_observed")),
+            ),
+            "transport_sent": True,
+            "ack_received": ack_result is not None,
+            "ack_result": ack_result,
+            "effect_observed": bool(rt_now.get("effect_observed")),
+            "effect_summary": rt_now.get("effect_summary"),
+            "vehicle_source": active_settings.vehicle_source,
+            "target": target_str,
             "timestamp": now_ms,
         }
 
-    async def _handle_mission_request(self, seq: int) -> None:
-        """Handles MAVLink MISSION_REQUEST / MISSION_REQUEST_INT from autopilot."""
+    async def _handle_mission_request(
+        self,
+        seq: int,
+        sender_addr: Optional[Tuple[str, int]] = None,
+        pkt_epoch: Optional[int] = None,
+        msg_dict: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Handles MAVLink MISSION_REQUEST / MISSION_REQUEST_INT matching active upload transfer."""
+        if self._mission_upload_state != "UPLOADING" or self._upload_future is None or self._upload_future.done():
+            logger.warning(f"Ignored unexpected MISSION_REQUEST seq={seq} while upload_state={self._mission_upload_state}")
+            return
+        if pkt_epoch is not None and pkt_epoch != self._active_upload_epoch:
+            logger.warning(f"Ignored stale-session MISSION_REQUEST seq={seq}")
+            return
+        if sender_addr is not None and not self._is_matching_transfer_sender(sender_addr, self._active_upload_target):
+            logger.warning(f"Ignored MISSION_REQUEST from {sender_addr}; active upload target is {self._active_upload_target}")
+            return
+        if msg_dict and msg_dict.get("mission_type", mavlink2.MAV_MISSION_TYPE_MISSION) != mavlink2.MAV_MISSION_TYPE_MISSION:
+            return
         if not self._pending_mission_wps or seq < 0 or seq >= len(self._pending_mission_wps):
             logger.warning(f"Received MISSION_REQUEST for out-of-range seq: {seq}")
             return
 
+        active_settings = get_settings()
         wp = self._pending_mission_wps[seq]
-        target_addr = self._last_sender_addr or (
-            self.settings.drone_ip,
-            14555 if self.settings.drone_ip in ("127.0.0.1", "localhost") else self.settings.telemetry_port,
-        )
+        target_addr = self._active_upload_target or self._resolve_target_addr()
 
         cmd = mavlink2.MAV_CMD_NAV_WAYPOINT
         action = str(wp.get("action", wp.get("command", "WAYPOINT"))).upper()
@@ -951,8 +1583,8 @@ class TelemetryPipeline:
             cmd = mavlink2.MAV_CMD_NAV_LOITER_TIME
 
         item_msg = self.mav_parser.mav.mission_item_int_encode(
-            target_system=1,
-            target_component=1,
+            target_system=active_settings.expected_system_id,
+            target_component=active_settings.expected_component_id,
             seq=seq,
             frame=mavlink2.MAV_FRAME_GLOBAL_RELATIVE_ALT,
             command=cmd,
@@ -977,36 +1609,75 @@ class TelemetryPipeline:
             "progress_percent": round(((seq + 1) / len(self._pending_mission_wps)) * 100.0, 1),
         })
 
-    async def _handle_mission_ack(self, ack_type: int) -> None:
-        """Handles MAVLink MISSION_ACK from autopilot."""
-        logger.info(f"Received MAVLink MISSION_ACK from vehicle: code={ack_type}")
-        if self._upload_future and not self._upload_future.done():
-            self._upload_future.set_result(ack_type)
+    async def _handle_mission_ack(
+        self,
+        ack_type: int,
+        sender_addr: Optional[Tuple[str, int]] = None,
+        pkt_epoch: Optional[int] = None,
+        msg_dict: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Handles MAVLink MISSION_ACK only when matching the active upload transfer and sender."""
+        if self._mission_upload_state != "UPLOADING" or self._upload_future is None or self._upload_future.done():
+            logger.warning(f"Ignored late/unsolicited MISSION_ACK (code={ack_type}) while upload_state={self._mission_upload_state}")
+            return
+        if pkt_epoch is not None and pkt_epoch != self._active_upload_epoch:
+            logger.warning(f"Ignored stale-session MISSION_ACK (epoch {pkt_epoch} != {self._active_upload_epoch})")
+            return
+        if sender_addr is not None and not self._is_matching_transfer_sender(sender_addr, self._active_upload_target):
+            logger.warning(f"Ignored MISSION_ACK from unexpected sender {sender_addr} (expected {self._active_upload_target})")
+            return
+        if msg_dict and msg_dict.get("mission_type", mavlink2.MAV_MISSION_TYPE_MISSION) != mavlink2.MAV_MISSION_TYPE_MISSION:
+            return
 
-    async def _handle_mission_count_download(self, count: int) -> None:
-        """Handles MAVLink MISSION_COUNT received during mission download."""
+        logger.info(f"Received matching MAVLink MISSION_ACK from {sender_addr}: code={ack_type}")
+        self._upload_future.set_result(ack_type)
+
+    async def _handle_mission_count_download(
+        self,
+        count: int,
+        sender_addr: Optional[Tuple[str, int]] = None,
+        pkt_epoch: Optional[int] = None,
+    ) -> None:
+        """Handles MAVLink MISSION_COUNT received during active mission download."""
+        if self._download_future is None or self._download_future.done():
+            logger.warning(f"Ignored unsolicited MISSION_COUNT ({count}) outside active download.")
+            return
+        if pkt_epoch is not None and pkt_epoch != self._active_download_epoch:
+            return
+        if sender_addr is not None and not self._is_matching_transfer_sender(sender_addr, self._active_download_target):
+            return
+
         self._download_total = count
         self._downloaded_wps = []
         logger.info(f"Autopilot reports {count} waypoints onboard.")
         if count == 0:
-            if self._download_future and not self._download_future.done():
-                self._download_future.set_result([])
+            self._download_future.set_result([])
             return
 
-        target_addr = self._last_sender_addr or (
-            self.settings.drone_ip,
-            14555 if self.settings.drone_ip in ("127.0.0.1", "localhost") else self.settings.telemetry_port,
-        )
+        active_settings = get_settings()
+        target_addr = self._active_download_target or self._resolve_target_addr()
         req_msg = self.mav_parser.mav.mission_request_int_encode(
-            target_system=1,
-            target_component=1,
+            target_system=active_settings.expected_system_id,
+            target_component=active_settings.expected_component_id,
             seq=0,
             mission_type=mavlink2.MAV_MISSION_TYPE_MISSION,
         )
         await self.transport.send(req_msg.pack(self.mav_parser.mav), target_addr)
 
-    async def _handle_mission_item_download(self, msg_dict: Dict[str, Any]) -> None:
-        """Handles MAVLink MISSION_ITEM or MISSION_ITEM_INT during download."""
+    async def _handle_mission_item_download(
+        self,
+        msg_dict: Dict[str, Any],
+        sender_addr: Optional[Tuple[str, int]] = None,
+        pkt_epoch: Optional[int] = None,
+    ) -> None:
+        """Handles MAVLink MISSION_ITEM or MISSION_ITEM_INT during active download."""
+        if self._download_future is None or self._download_future.done():
+            return
+        if pkt_epoch is not None and pkt_epoch != self._active_download_epoch:
+            return
+        if sender_addr is not None and not self._is_matching_transfer_sender(sender_addr, self._active_download_target):
+            return
+
         seq = msg_dict.get("seq", 0)
         raw_x = msg_dict.get("x", 0)
         raw_y = msg_dict.get("y", 0)
@@ -1027,24 +1698,22 @@ class TelemetryPipeline:
         }
         self._downloaded_wps.append(wp_item)
 
-        target_addr = self._last_sender_addr or (
-            self.settings.drone_ip,
-            14555 if self.settings.drone_ip in ("127.0.0.1", "localhost") else self.settings.telemetry_port,
-        )
+        active_settings = get_settings()
+        target_addr = self._active_download_target or self._resolve_target_addr()
 
         next_seq = seq + 1
         if next_seq < self._download_total:
             req_msg = self.mav_parser.mav.mission_request_int_encode(
-                target_system=1,
-                target_component=1,
+                target_system=active_settings.expected_system_id,
+                target_component=active_settings.expected_component_id,
                 seq=next_seq,
                 mission_type=mavlink2.MAV_MISSION_TYPE_MISSION,
             )
             await self.transport.send(req_msg.pack(self.mav_parser.mav), target_addr)
         else:
             ack_msg = self.mav_parser.mav.mission_ack_encode(
-                target_system=1,
-                target_component=1,
+                target_system=active_settings.expected_system_id,
+                target_component=active_settings.expected_component_id,
                 type=mavlink2.MAV_MISSION_ACCEPTED,
                 mission_type=mavlink2.MAV_MISSION_TYPE_MISSION,
             )
@@ -1053,94 +1722,130 @@ class TelemetryPipeline:
                 self._download_future.set_result(self._downloaded_wps)
 
     async def upload_mission_mavlink(
-        self, waypoints: List[Dict[str, Any]], target_addr: Optional[Tuple[str, int]] = None
+        self,
+        waypoints: List[Dict[str, Any]],
+        target_addr: Optional[Tuple[str, int]] = None,
+        *,
+        persist_upload_status: bool = True,
+        timeout_sec: float = 5.0,
     ) -> Dict[str, Any]:
-        """Dispatches an authentic MAVLink mission upload sequence to the autopilot."""
+        """Dispatches an authentic MAVLink mission upload sequence to the configured endpoint."""
         if not waypoints:
             raise ValueError("Mission contains 0 waypoints")
+        if self._upload_future is not None and not self._upload_future.done():
+            raise ValueError("A mission upload is already in progress")
+
+        active_settings = get_settings()
+        resolved_target = self._resolve_target_addr(target_addr)
 
         self._pending_mission_wps = waypoints
-        self._upload_future = asyncio.get_event_loop().create_future()
+        self._upload_future = asyncio.get_running_loop().create_future()
+        self._active_upload_target = resolved_target
+        self._active_upload_epoch = self._session_epoch
         self._mission_upload_state = "UPLOADING"
         self.latest_state.mission_progress.total_seq = len(waypoints)
 
-        target_addr = target_addr or self._last_sender_addr or (
-            self.settings.drone_ip,
-            14555 if self.settings.drone_ip in ("127.0.0.1", "localhost") else self.settings.telemetry_port,
-        )
-        self._last_sender_addr = target_addr
+        if active_settings.vehicle_source == "LOCAL_SIMULATOR":
+            self._last_sender_addr = resolved_target
 
         await self.ws_manager.broadcast({
             "type": "MISSION_UPLOAD_STATUS",
             "status": "UPLOAD_STARTED",
-            "message": f"Initiating MAVLink mission upload ({len(waypoints)} waypoints)...",
+            "message": f"Initiating MAVLink mission upload ({len(waypoints)} waypoints) to {resolved_target[0]}:{resolved_target[1]}...",
             "waypoint_count": len(waypoints),
         })
 
         # Send MISSION_COUNT
         count_msg = self.mav_parser.mav.mission_count_encode(
-            target_system=1,
-            target_component=1,
+            target_system=active_settings.expected_system_id,
+            target_component=active_settings.expected_component_id,
             count=len(waypoints),
             mission_type=mavlink2.MAV_MISSION_TYPE_MISSION,
         )
-        await self.transport.send(count_msg.pack(self.mav_parser.mav), target_addr)
-        logger.info(f"Dispatched MAVLink MISSION_COUNT ({len(waypoints)}) to {target_addr}")
+        await self.transport.send(count_msg.pack(self.mav_parser.mav), resolved_target)
+        logger.info(f"Dispatched MAVLink MISSION_COUNT ({len(waypoints)}) to {resolved_target}")
 
         try:
-            ack_code = await asyncio.wait_for(self._upload_future, timeout=5.0)
+            ack_code = await asyncio.wait_for(self._upload_future, timeout=timeout_sec)
             if ack_code == mavlink2.MAV_MISSION_ACCEPTED:
                 self._mission_upload_state = "UPLOADED"
                 self.latest_state.mission_progress.mission_state = "LOADED"
-                await self._persist_mission_upload_status("UPLOADED")
+                if persist_upload_status:
+                    await self._persist_mission_upload_status("UPLOADED")
+                source_label = (
+                    "Remote Simulator"
+                    if active_settings.vehicle_source == "REMOTE_SIMULATOR"
+                    else "Local Simulator"
+                    if active_settings.vehicle_source == "LOCAL_SIMULATOR"
+                    else "ARIES Autopilot"
+                )
                 await self.ws_manager.broadcast({
                     "type": "MISSION_UPLOAD_STATUS",
                     "status": "ACKNOWLEDGED",
-                    "message": "Autopilot acknowledged mission upload successfully.",
+                    "message": f"{source_label} acknowledged mission upload ({len(waypoints)} waypoints).",
                     "waypoint_count": len(waypoints),
+                    "vehicle_source": active_settings.vehicle_source,
                 })
-                await self.record_event("MISSION_UPLOAD_ACKNOWLEDGED", {"waypoint_count": len(waypoints)})
-                return {"status": "ACKNOWLEDGED", "waypoint_count": len(waypoints), "message": "Mission uploaded and acknowledged by autopilot."}
+                await self.record_event(
+                    "MISSION_UPLOAD_ACKNOWLEDGED",
+                    {"waypoint_count": len(waypoints), "vehicle_source": active_settings.vehicle_source},
+                )
+                return {
+                    "status": "ACKNOWLEDGED",
+                    "waypoint_count": len(waypoints),
+                    "vehicle_source": active_settings.vehicle_source,
+                    "session_epoch": self._session_epoch,
+                    "message": f"{source_label} acknowledged mission upload.",
+                }
             else:
                 self._mission_upload_state = "FAILED"
-                await self._persist_mission_upload_status("FAILED")
+                if persist_upload_status:
+                    await self._persist_mission_upload_status("FAILED")
+                reason = self.latest_state.last_status_text or f"Vehicle rejected mission with ACK code: {ack_code}"
                 await self.ws_manager.broadcast({
                     "type": "MISSION_UPLOAD_STATUS",
                     "status": "UPLOAD_FAILED",
-                    "message": f"Autopilot rejected mission with ACK code: {ack_code}",
+                    "message": reason,
                 })
-                return {"status": "UPLOAD_FAILED", "ack_code": ack_code, "message": f"Autopilot rejected mission: {ack_code}"}
+                return {"status": "UPLOAD_FAILED", "ack_code": ack_code, "message": reason}
         except asyncio.TimeoutError:
             self._mission_upload_state = "FAILED"
-            await self._persist_mission_upload_status("FAILED")
+            if persist_upload_status:
+                await self._persist_mission_upload_status("FAILED")
             await self.ws_manager.broadcast({
                 "type": "MISSION_UPLOAD_STATUS",
                 "status": "UPLOAD_FAILED",
                 "message": "Mission upload timed out waiting for vehicle ACK.",
             })
             return {"status": "UPLOAD_FAILED", "error": "TIMEOUT", "message": "Upload timed out waiting for vehicle acknowledgement."}
+        finally:
+            self._upload_future = None
+            self._active_upload_target = None
+            self._active_upload_epoch = None
 
     async def download_mission_mavlink(
         self, target_addr: Optional[Tuple[str, int]] = None
     ) -> List[Dict[str, Any]]:
         """Requests active mission from autopilot via MAVLink MISSION_REQUEST_LIST."""
-        self._download_future = asyncio.get_event_loop().create_future()
+        active_settings = get_settings()
+        resolved_target = self._resolve_target_addr(target_addr)
+
+        self._download_future = asyncio.get_running_loop().create_future()
+        self._active_download_target = resolved_target
+        self._active_download_epoch = self._session_epoch
         self._downloaded_wps = []
         self._download_total = 0
 
-        target_addr = target_addr or self._last_sender_addr or (
-            self.settings.drone_ip,
-            14555 if self.settings.drone_ip in ("127.0.0.1", "localhost") else self.settings.telemetry_port,
-        )
-        self._last_sender_addr = target_addr
+        if active_settings.vehicle_source == "LOCAL_SIMULATOR":
+            self._last_sender_addr = resolved_target
 
         req_list_msg = self.mav_parser.mav.mission_request_list_encode(
-            target_system=1,
-            target_component=1,
+            target_system=active_settings.expected_system_id,
+            target_component=active_settings.expected_component_id,
             mission_type=mavlink2.MAV_MISSION_TYPE_MISSION,
         )
-        await self.transport.send(req_list_msg.pack(self.mav_parser.mav), target_addr)
-        logger.info(f"Dispatched MAVLink MISSION_REQUEST_LIST to {target_addr}")
+        await self.transport.send(req_list_msg.pack(self.mav_parser.mav), resolved_target)
+        logger.info(f"Dispatched MAVLink MISSION_REQUEST_LIST to {resolved_target}")
 
         try:
             wps = await asyncio.wait_for(self._download_future, timeout=5.0)
@@ -1148,6 +1853,10 @@ class TelemetryPipeline:
         except asyncio.TimeoutError:
             logger.warning("Mission download timed out waiting for vehicle.")
             return []
+        finally:
+            self._download_future = None
+            self._active_download_target = None
+            self._active_download_epoch = None
 
     async def _persist_home_to_active_mission(self) -> None:
         """Stores confirmed home coordinates in SQLite for current mission."""
@@ -1182,11 +1891,16 @@ class TelemetryPipeline:
                 logger.error(f"Error persisting mission upload status: {e}")
 
     async def _send_recovery_request(self, missing_sequences: List[int]) -> None:
-        """Dispatches an application recovery retransmission request to the sender."""
-        target_addr = self._last_sender_addr or (
-            self.settings.drone_ip,
-            self.settings.telemetry_port,
-        )
+        """Dispatches an application recovery retransmission request only when both endpoints support it."""
+        active_settings = get_settings()
+        if (
+            active_settings.vehicle_source == "REAL_ARIES"
+            or active_settings.operation_mode == "HARDWARE"
+            or not active_settings.json_recovery_enabled
+        ):
+            return
+
+        target_addr = self._resolve_target_addr()
         payload = {
             "type": "RECOVERY_REQUEST",
             "mission_id": self.mission_id,
@@ -1214,20 +1928,21 @@ class TelemetryPipeline:
             "timestamp": ts,
         })
 
-        # Save gap event to SQLite asynchronously
-        async with AsyncSessionLocal() as session:
-            try:
-                gap = TelemetryGap(
-                    mission_id=self.mission_id,
-                    expected_sequence=seq,
-                    detected_at=ts,
-                    status=status,
-                    recovered_at=ts if status == "RECOVERED" else None,
-                )
-                session.add(gap)
-                await session.commit()
-            except Exception as e:
-                logger.error(f"Error persisting gap event: {e}")
+        # Serialize gap DB writes so bursts do not spawn concurrent SQLite lock contention.
+        async with self._gap_db_lock:
+            async with AsyncSessionLocal() as session:
+                try:
+                    gap = TelemetryGap(
+                        mission_id=self.mission_id,
+                        expected_sequence=seq,
+                        detected_at=ts,
+                        status=status,
+                        recovered_at=ts if status == "RECOVERED" else None,
+                    )
+                    session.add(gap)
+                    await session.commit()
+                except Exception as e:
+                    logger.error(f"Error persisting gap event: {e}")
 
     def set_mock_gnss(
         self,
@@ -1238,7 +1953,11 @@ class TelemetryPipeline:
         sats: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Toggles Mock GNSS telemetry injection for offline bench and development testing."""
+        if enabled and get_settings().operation_mode == "HARDWARE":
+            raise ValueError("Mock GNSS injection is disabled while operating_mode is HARDWARE.")
+
         self._mock_gnss_enabled = enabled
+        self.latest_state.mock_gnss_active = enabled
         if lat is not None:
             self._mock_lat = float(lat)
         if lon is not None:
@@ -1250,6 +1969,8 @@ class TelemetryPipeline:
 
         now_ms = current_time_ms()
         if self._mock_gnss_enabled:
+            if self._last_confirmed_source == "UNKNOWN":
+                self.latest_state.data_source = "MOCK_GNSS"
             self.latest_state.gps.latitude = self._mock_lat
             self.latest_state.gps.longitude = self._mock_lon
             self.latest_state.gps.altitude_m = self._mock_alt
@@ -1276,9 +1997,13 @@ class TelemetryPipeline:
                 self.latest_state.home.longitude = self._mock_lon
                 self.latest_state.home.altitude_m = self._mock_alt
                 self.latest_state.home.is_set = True
+        else:
+            if self.latest_state.data_source == "MOCK_GNSS":
+                self.latest_state.data_source = self._last_confirmed_source
 
         return {
             "mock_gnss_enabled": self._mock_gnss_enabled,
+            "data_source": self.latest_state.data_source,
             "latitude": self.latest_state.gps.latitude,
             "longitude": self.latest_state.gps.longitude,
             "altitude_m": self.latest_state.gps.altitude_m,
@@ -1302,6 +2027,7 @@ class TelemetryPipeline:
             self.latest_state.gps.is_stale = False
             self.latest_state.gps.last_update_ms = now_ms
 
+        self.latest_state.mock_gnss_active = self._mock_gnss_enabled
         await self.ws_manager.broadcast({
             "type": "TELEMETRY_UPDATE",
             "mission_id": self.mission_id,
@@ -1313,31 +2039,38 @@ class TelemetryPipeline:
         while self._is_active:
             try:
                 await asyncio.sleep(0.25)
+                now_ms = current_time_ms()
+                active_settings = get_settings()
+                self.settings = active_settings
+                self.reliability.settings = active_settings
+
                 # Recalculate data health to catch transitions (e.g. LIVE -> DEGRADED -> STALE -> DISCONNECTED)
                 health = self.reliability.get_data_health()
                 self.latest_state.data_health = health
+                self.latest_state.mock_gnss_active = self._mock_gnss_enabled
+                self.latest_state.data_source = self._resolve_data_source()
+                self._sync_state_metadata()
 
                 curr_status = health.status
                 if curr_status != self._prev_conn_status:
                     if curr_status in ("LIVE", "CONNECTED") and self._prev_conn_status in ("DISCONNECTED", "RECONNECTING"):
-                        asyncio.create_task(self.record_event("VEHICLE_CONNECTED", {"status": curr_status}))
+                        self._schedule_event(self.record_event("VEHICLE_CONNECTED", {"status": curr_status}))
                     elif curr_status == "DISCONNECTED" and self._prev_conn_status != "DISCONNECTED":
-                        asyncio.create_task(self.record_event("COMMUNICATION_LOST", {"status": curr_status, "age_ms": health.last_packet_age_ms}))
+                        self._schedule_event(self.record_event("COMMUNICATION_LOST", {"status": curr_status, "age_ms": health.last_packet_age_ms}))
                     self._prev_conn_status = curr_status
 
                 # GPS Staleness & Loss Evaluation (Section 25)
                 if self._mock_gnss_enabled:
-                    self.latest_state.gps.last_update_ms = current_time_ms()
+                    self.latest_state.gps.last_update_ms = now_ms
                     self.latest_state.gps.is_stale = False
                     self.latest_state.gps.valid = True
                 else:
-                    now_ms = current_time_ms()
                     last_gps_ms = self.latest_state.gps.last_update_ms
                     if last_gps_ms:
                         gps_age_ms = now_ms - last_gps_ms
-                        if gps_age_ms > self.settings.stale_threshold_stale_ms:
+                        if gps_age_ms > active_settings.stale_threshold_stale_ms:
                             self.latest_state.gps.is_stale = True
-                        if gps_age_ms > self.settings.disconnected_timeout_ms:
+                        if gps_age_ms > active_settings.disconnected_timeout_ms:
                             self.latest_state.gps.valid = False
 
                 # If connection dropped or degraded, notify UI immediately
@@ -1346,6 +2079,18 @@ class TelemetryPipeline:
                         "type": "HEALTH_UPDATE",
                         "mission_id": self.mission_id,
                         "data_health": health.model_dump(),
+                        "data_source": self.latest_state.data_source,
+                        "connection_stage": self.latest_state.connection_stage,
+                        "vehicle_source": self.latest_state.vehicle_source,
+                        "expected_system_id": self.latest_state.expected_system_id,
+                        "expected_component_id": self.latest_state.expected_component_id,
+                        "observed_system_id": self.latest_state.observed_system_id,
+                        "observed_component_id": self.latest_state.observed_component_id,
+                        "observed_endpoint": self.latest_state.observed_endpoint,
+                        "identity_mismatch": self.latest_state.identity_mismatch,
+                        "mismatch_reason": self.latest_state.mismatch_reason,
+                        "mock_gnss_active": self.latest_state.mock_gnss_active,
+                        "last_heartbeat_at": self.latest_state.last_heartbeat_at,
                     })
 
                 # Check for unacknowledged command timeouts (> 5000ms pending without ACK)
@@ -1372,6 +2117,8 @@ class TelemetryPipeline:
                                         "command_name": cmd.command_name,
                                         "command_id": cmd.command_id,
                                         "status": "TIMEOUT",
+                                        "outcome_label": "No reply",
+                                        "effect_observed": False,
                                         "timestamp": now_ms,
                                     })
                                 await session.commit()
@@ -1388,12 +2135,14 @@ class TelemetryPipeline:
         Batches database inserts over a 100ms window (up to 60 packets) to drastically
         reduce SQLite transactions and eliminate disk thrashing.
         """
-        while self._is_active:
+        while True:
             batch: List[Dict[str, Any]] = []
+            stopping = False
             try:
                 # Get first item (blocking wait)
                 item = await self.persistence_queue.get()
                 if item is None:
+                    self.persistence_queue.task_done()
                     break
                 batch.append(item)
 
@@ -1406,6 +2155,8 @@ class TelemetryPipeline:
                     try:
                         next_item = await asyncio.wait_for(self.persistence_queue.get(), timeout=remaining)
                         if next_item is None:
+                            self.persistence_queue.task_done()
+                            stopping = True
                             break
                         batch.append(next_item)
                     except (asyncio.TimeoutError, TimeoutError):
@@ -1482,11 +2233,14 @@ class TelemetryPipeline:
 
                     await session.commit()
 
-                for _ in batch:
-                    self.persistence_queue.task_done()
-
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.error(f"Error in persistence batch worker: {e}", exc_info=True)
                 await asyncio.sleep(0.5)
+
+            finally:
+                for _ in batch:
+                    self.persistence_queue.task_done()
+            if stopping:
+                break

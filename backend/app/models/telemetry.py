@@ -76,6 +76,9 @@ class MissionProgressData(BaseModel):
 class FlightData(BaseModel):
     armed: Optional[bool] = None
     mode: Optional[str] = None
+    system_status: Optional[str] = None
+    failsafe_active: Optional[bool] = None
+    failsafe_reason: Optional[str] = None
 
 
 class DataHealth(BaseModel):
@@ -95,8 +98,37 @@ class DataHealth(BaseModel):
     last_packet_age_ms: Optional[int] = None
 
 
+TelemetrySource = Literal["HARDWARE", "SIMULATOR", "REMOTE_SIMULATOR", "REPLAY", "MOCK_GNSS", "UNKNOWN"]
+VehicleSource = Literal["LOCAL_SIMULATOR", "REMOTE_SIMULATOR", "REAL_ARIES"]
+ConnectionStage = Literal[
+    "OFFLINE",
+    "LISTENING",
+    "WAITING_FOR_HEARTBEAT",
+    "VEHICLE_DETECTED",
+    "RECEIVING_TELEMETRY",
+    "STALE",
+    "LINK_LOST",
+]
+
+
 class NormalizedTelemetry(BaseModel):
     drone_id: str = "VEGAPilot-01"
+    data_source: TelemetrySource = "UNKNOWN"
+    vehicle_source: VehicleSource = "LOCAL_SIMULATOR"
+    link_interface: str = "UDP"
+    connection_stage: ConnectionStage = "OFFLINE"
+    expected_system_id: int = 1
+    expected_component_id: int = 1
+    observed_system_id: Optional[int] = None
+    observed_component_id: Optional[int] = None
+    observed_endpoint: Optional[str] = None
+    identity_mismatch: bool = False
+    mismatch_reason: Optional[str] = None
+    last_status_text: Optional[str] = None
+    last_status_severity: Optional[int] = None
+    session_epoch: int = 0
+    mock_gnss_active: bool = False
+    last_heartbeat_at: Optional[int] = None
     source_sequence: Optional[int] = None
     received_sequence: int = 0
     source_timestamp: Optional[int] = None

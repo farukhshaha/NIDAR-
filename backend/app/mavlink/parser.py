@@ -51,8 +51,8 @@ class MavlinkParser:
         return results
 
 
-def extract_flight_mode(custom_mode: int, base_mode: int) -> str:
-    """Map MAVLink base and custom modes into friendly human strings."""
+def extract_flight_mode(custom_mode: Optional[int], base_mode: int) -> str:
+    """Map MAVLink base and custom modes into friendly human strings, keeping unmapped values UNKNOWN."""
     # Standard ArduPilot / PX4 mode mapping conventions
     modes_map = {
         0: "STABILIZE",
@@ -67,7 +67,27 @@ def extract_flight_mode(custom_mode: int, base_mode: int) -> str:
         16: "POSHOLD",
         17: "BRAKE",
     }
-    return modes_map.get(custom_mode, f"MODE_{custom_mode}")
+    if custom_mode is None:
+        return "UNKNOWN"
+    return modes_map.get(custom_mode, "UNKNOWN")
+
+
+def extract_mav_state(system_status: Optional[int]) -> str:
+    """Map MAVLink HEARTBEAT.system_status (MAV_STATE) into human-readable text or UNKNOWN."""
+    state_map = {
+        0: "UNINIT",
+        1: "BOOT",
+        2: "CALIBRATING",
+        3: "STANDBY",
+        4: "ACTIVE",
+        5: "CRITICAL",
+        6: "EMERGENCY",
+        7: "POWEROFF",
+        8: "FLIGHT_TERMINATION",
+    }
+    if system_status is None:
+        return "UNKNOWN"
+    return state_map.get(system_status, "UNKNOWN")
 
 
 def is_vehicle_armed(base_mode: int) -> bool:

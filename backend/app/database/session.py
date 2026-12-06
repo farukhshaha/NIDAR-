@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.pool import NullPool
 from app.config import get_settings
 from app.database.models import Base
@@ -23,6 +23,18 @@ engine = create_async_engine(
     poolclass=NullPool,
     connect_args={"check_same_thread": False, "timeout": 15},
 )
+
+
+@event.listens_for(engine.sync_engine, "connect")
+def _configure_sqlite_pragma(dbapi_connection, _connection_record) -> None:
+    """Apply per-connection SQLite WAL and busy-timeout pragmas to prevent lock failures."""
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA busy_timeout=15000;")
+        cursor.execute("PRAGMA journal_mode=WAL;")
+        cursor.execute("PRAGMA synchronous=NORMAL;")
+    finally:
+        cursor.close()
 
 # Async session factory
 AsyncSessionLocal = async_sessionmaker(

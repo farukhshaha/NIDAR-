@@ -19,10 +19,13 @@ import {
 } from '../services/apiService';
 import { useMissionStore } from '../stores/useMissionStore';
 import { useAlertStore } from '../stores/useAlertStore';
+import { useConnectionStore } from '../stores/useConnectionStore';
 
 export const TelemetryLogPage: React.FC = () => {
   const { activeMissionId } = useMissionStore();
   const { addAlert } = useAlertStore();
+  const { operationMode, dataSource } = useConnectionStore();
+  const isHardwareMode = operationMode === 'HARDWARE' || dataSource === 'HARDWARE';
 
   const [missions, setMissions] = useState<Mission[]>([]);
   const [selectedMissionId, setSelectedMissionId] = useState<string>(activeMissionId);
@@ -204,10 +207,15 @@ export const TelemetryLogPage: React.FC = () => {
             ) : (
               <button
                 onClick={handleStartReplay}
-                className="flex items-center gap-1 px-2.5 py-1 rounded bg-purple-600 hover:bg-purple-500 text-white font-bold text-[11px] transition shadow"
-                title="Replay stored packets from SQLite back into the Primary Flight Display (PFD)"
+                disabled={isHardwareMode}
+                className="flex items-center gap-1 px-2.5 py-1 rounded bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white font-bold text-[11px] transition shadow"
+                title={
+                  isHardwareMode
+                    ? 'Telemetry replay is disabled while operating mode is HARDWARE'
+                    : 'Replay stored packets from SQLite back into the Primary Flight Display (PFD)'
+                }
               >
-                <Play className="w-3 h-3" /> Replay to PFD
+                <Play className="w-3 h-3" /> {isHardwareMode ? 'Replay Locked (HW)' : 'Replay to PFD'}
               </button>
             )}
           </div>

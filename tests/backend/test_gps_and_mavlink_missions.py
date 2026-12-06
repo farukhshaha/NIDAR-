@@ -47,7 +47,9 @@ async def test_gps_normalization_and_validation():
         assert gps.heading_deg == 184.2
         assert gps.valid is True
         assert gps.is_stale is False
-        assert gps.gps_fix is True
+        assert gps.gps_fix is False
+        assert gps.fix_type is None
+        assert gps.satellites is None
     finally:
         await pipeline.stop()
         set_pipeline(None)

@@ -1,3 +1,38 @@
+export type TelemetrySource =
+  | 'HARDWARE'
+  | 'SIMULATOR'
+  | 'REMOTE_SIMULATOR'
+  | 'REPLAY'
+  | 'MOCK_GNSS'
+  | 'UNKNOWN';
+
+export type VehicleSource = 'LOCAL_SIMULATOR' | 'REMOTE_SIMULATOR' | 'REAL_ARIES';
+
+export type ConnectionStage =
+  | 'OFFLINE'
+  | 'LISTENING'
+  | 'WAITING_FOR_HEARTBEAT'
+  | 'VEHICLE_DETECTED'
+  | 'RECEIVING_TELEMETRY'
+  | 'STALE'
+  | 'LINK_LOST';
+
+export interface SupportedLinkInterface {
+  id: string;
+  label: string;
+  available: boolean;
+  description: string;
+}
+
+export type BrowserWsStatus =
+  | 'CONNECTING'
+  | 'CONNECTED'
+  | 'RECONNECTING'
+  | 'DISCONNECTING'
+  | 'DISCONNECTED';
+
+export type VehicleLinkStatus = 'LIVE' | 'DEGRADED' | 'STALE' | 'DISCONNECTED';
+
 export type ConnectionStatus =
   | "LIVE"
   | "CONNECTED"
@@ -77,6 +112,9 @@ export interface MissionProgressData {
 export interface FlightData {
   armed: boolean | null;
   mode: string | null;
+  system_status?: string | null;
+  failsafe_active?: boolean | null;
+  failsafe_reason?: string | null;
 }
 
 export interface DataHealth {
@@ -98,6 +136,22 @@ export interface DataHealth {
 
 export interface NormalizedTelemetry {
   drone_id: string;
+  data_source?: TelemetrySource;
+  vehicle_source?: VehicleSource;
+  link_interface?: string;
+  connection_stage?: ConnectionStage;
+  expected_system_id?: number;
+  expected_component_id?: number;
+  observed_system_id?: number | null;
+  observed_component_id?: number | null;
+  observed_endpoint?: string | null;
+  identity_mismatch?: boolean;
+  mismatch_reason?: string | null;
+  last_status_text?: string | null;
+  last_status_severity?: number | null;
+  session_epoch?: number;
+  mock_gnss_active?: boolean;
+  last_heartbeat_at?: number | null;
   source_sequence: number | null;
   received_sequence: number;
   source_timestamp: number | null;
@@ -177,13 +231,29 @@ export interface NetworkConfig {
   gcs_ip: string;
   gcs_bind_host: string;
   drone_ip: string;
+  drone_port?: number;
   subnet_mask: string;
   telemetry_transport: string;
   telemetry_port: number;
   websocket_host: string;
   websocket_port: number;
+  vehicle_source?: VehicleSource;
   operation_mode: string;
   drone_id: string;
+  expected_system_id?: number;
+  expected_component_id?: number;
+  telemetry_rate_hz?: number;
+  telemetry_message_mix?: 'FULL' | 'LORA_COMPACT';
+  json_recovery_enabled?: boolean;
+  supported_interfaces?: SupportedLinkInterface[];
+  unavailable_interfaces_note?: string;
+  connection_stage?: ConnectionStage;
+  connection_state?: string;
+  observed_system_id?: number | null;
+  observed_component_id?: number | null;
+  observed_endpoint?: string | null;
+  identity_mismatch?: boolean;
+  mismatch_reason?: string | null;
   stale_threshold_degraded_ms: number;
   stale_threshold_stale_ms: number;
   disconnected_timeout_ms: number;
@@ -200,7 +270,15 @@ export interface Waypoint {
   action?: string;
 }
 
-export type CommandStatus = 'PENDING' | 'SENT' | 'ACKNOWLEDGED' | 'FAILED';
+export type CommandStatus = 'PENDING' | 'SENT' | 'ACKNOWLEDGED' | 'FAILED' | 'TIMEOUT';
+
+export type CommandOutcomeLabel =
+  | 'Sent'
+  | 'Accepted'
+  | 'Rejected'
+  | 'No reply'
+  | 'Send failed'
+  | 'Effect observed';
 
 export interface CommandLogItem {
   id: number;
@@ -208,6 +286,15 @@ export interface CommandLogItem {
   command_name: string;
   command_id: number;
   status: CommandStatus;
+  outcome_label?: CommandOutcomeLabel | string;
+  transport_sent?: boolean;
+  ack_received?: boolean;
+  ack_result?: number | null;
+  effect_observed?: boolean;
+  effect_summary?: string | null;
+  vehicle_source?: string;
+  session_epoch?: number | null;
+  target?: string | null;
   timestamp: number;
   acknowledged_at?: number | null;
   details?: string | null;
